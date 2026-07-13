@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-codeintel.py — Code Intelligence DB v1.1.2
+codeintel.py — Code Intelligence DB
 
 Single-file, standard-library-only implementation.
 
@@ -10,7 +10,33 @@ Usage:
     python codeintel.py find <name>   — find entities by name
     python codeintel.py stale         — list files modified since last scan
 
-DB path: .codeintel/codeintel.sqlite  (relative to cwd)
+Versions
+--------
+Three distinct versions exist and must not be conflated:
+
+* SCANNER_VERSION       — this program's version.
+* SCHEMA_BASE_VERSION   — the version of the embedded SCHEMA_SQL below.
+* effective schema      — the schema actually present in a given database,
+                          derived from the applied rows of its migration
+                          ledger (schema_migration).  Never a constant; always
+                          read from the database.  See CodeIndexDb.migration_state().
+
+`status` reports all three.
+
+Database location
+-----------------
+Each repository owns its own database at:
+
+    <repo-root>/.codeintel/codeintel.sqlite
+
+The repo root of a *scan target* determines the database — not the caller's
+current working directory.  Commands with no repository target (status, find,
+orient, drifts, stale, …) anchor on the repo root enclosing the cwd.  An
+explicit --db_path overrides both and is used exactly as given.
+
+Cross-repository queries are served by CodeIntelDbUnionConnection, which opens
+several repository-local databases read-only.  Scanning never consolidates
+repositories into one shared database.
 """
 
 import ast
@@ -21,6 +47,7 @@ import inspect
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 import typing
 from dataclasses import dataclass
@@ -31,9 +58,34 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # Version constants
 # ---------------------------------------------------------------------------
 
-SCHEMA_VERSION = "1.3.0"
-SCANNER_VERSION = "codeintel 1.3.0"
-DEFAULT_DB_PATH = Path(".codeintel") / "codeintel.sqlite"
+# This program's version.
+SCANNER_VERSION = "codeintel 1.6.0"
+
+# The version of the *extraction behaviour* — bumped ONLY when the facts the
+# extractors produce change (the AST walk, the SQL state machine, hashing).
+#
+# This is deliberately not SCANNER_VERSION.  An index is a pure function of
+# (source at a commit, extraction behaviour), so this constant is a cache key:
+# it decides whether an index built elsewhere can be reused rather than rebuilt.
+# SCANNER_VERSION is far too coarse for that job — a CLI flag or a docstring fix
+# would invalidate the entire shared cache for no reason.  A change to the AST
+# walk must invalidate it; a change to help text must not.
+EXTRACTOR_VERSION = "1.0.0"
+
+# The version of the embedded SCHEMA_SQL below — the schema a brand-new
+# database starts from, before any migration in codeintel_migrations.tsv is
+# applied.  This is NOT the schema version of any given database: migrations
+# carry a database forward from here.  For the version a database actually has,
+# read its migration ledger (CodeIndexDb.migration_state()['effective_version']).
+SCHEMA_BASE_VERSION = "1.3.0"
+
+# A repository's database lives at <repo-root>/.codeintel/codeintel.sqlite.
+# There is deliberately no module-level "default DB path" constant: any such
+# constant is relative, and a relative path silently means "relative to the
+# cwd", which is the bug this design exists to prevent.  Always resolve through
+# _resolve_db_path() / _default_db_path_for_target(), which anchor on a repo root.
+DB_DIR_NAME = ".codeintel"
+DB_FILE_NAME = "codeintel.sqlite"
 
 # Qualified names approved during bootstrap — the minimal hard-coded seed.
 # Once bootstrapped, these functions obey the same hash-freshness rules as
@@ -492,6 +544,75 @@ def _get_branch_name(git_root: Path) -> str:
         return "main"
 
 
+def _get_git_provenance(root: Path) -> Tuple[str, str]:
+    """
+    Return (commit_sha, tree_state) for a repository root.
+
+    tree_state is one of:
+      'clean'   — the working tree matches HEAD; this index is reproducible from
+                  commit_sha alone, and may therefore be published to a shared cache.
+      'dirty'   — the tree has uncommitted changes.  The index is perfectly valid
+                  locally, but it is NOT reproducible from commit_sha, so its cache
+                  key would be a lie.  It must never be published.
+      'unknown' — not a git repo, or git is unavailable.
+
+    commit_sha is '' when there is no commit to name.
+
+    Uses the git binary (via stdlib subprocess) rather than parsing .git by hand:
+    packed refs, worktrees, and submodules make hand-parsing fragile, and dirtiness
+    cannot be determined from .git/HEAD at all.  Falls back to reading .git/HEAD
+    when git is absent, in which case dirtiness is honestly reported as unknown.
+    """
+    def _git(*args: str) -> Optional[str]:
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(root), *args],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if out.returncode != 0:
+            return None
+        return out.stdout.strip()
+
+    sha = _git("rev-parse", "HEAD")
+    if sha is None:
+        # No git binary (or not a repo).  Fall back to reading HEAD directly: a
+        # detached HEAD stores the sha inline.  Dirtiness stays unknown — better
+        # to say so than to guess.
+        head = root / ".git" / "HEAD"
+        try:
+            content = head.read_text(encoding="utf-8").strip()
+        except OSError:
+            return "", "unknown"
+        if content and not content.startswith("ref:"):
+            return content, "unknown"
+        return "", "unknown"
+
+    porcelain = _git("status", "--porcelain")
+    if porcelain is None:
+        return sha, "unknown"
+
+    # Ignore our own database when judging the tree.  A scan writes
+    # <repo>/.codeintel/, so in a repo that has not yet gitignored it, the
+    # scanner's own output would show up as an untracked change and report every
+    # tree as dirty — the tool declaring itself unreproducible because it ran.
+    # The index must never be an input to its own cacheability.
+    #
+    # Everything else counts, including untracked files: an untracked .py IS
+    # indexed but is NOT in the commit, so the resulting index genuinely cannot
+    # be reproduced from commit_sha alone.
+    changes = []
+    for line in porcelain.splitlines():
+        path = line[3:].strip().strip('"') if len(line) > 3 else ""
+        if path.startswith(f"{DB_DIR_NAME}/") or path == DB_DIR_NAME:
+            continue
+        if line.strip():
+            changes.append(line)
+
+    return sha, ("dirty" if changes else "clean")
+
+
 def _get_repo_info(scan_path: Path) -> Tuple[str, str, str]:
     """Return (repo_slug, root_path_str, branch_name)."""
     candidate = scan_path if scan_path.is_dir() else scan_path.parent
@@ -503,6 +624,102 @@ def _get_repo_info(scan_path: Path) -> Tuple[str, str, str]:
     # to cwd unless cwd happens to be that root.
     root = candidate.resolve()
     return root.name, str(root), "main"
+
+
+# ---------------------------------------------------------------------------
+# Database path resolution
+#
+# One database per repository, at <repo-root>/.codeintel/codeintel.sqlite.
+#
+# The rules, in order:
+#   1. An explicit db_path wins, always, and is used exactly as given.
+#   2. Otherwise anchor on a *target*: the scan/source path for commands that
+#      have one, or the cwd for commands that do not.
+#   3. From that anchor, the repo root is the enclosing git root if there is
+#      one; failing that, an ancestor that already owns a database; failing
+#      that, the anchor itself.
+#
+# Nothing here depends on where codeintel.py itself lives.
+# ---------------------------------------------------------------------------
+
+
+def _db_path_for_root(root: Path) -> Path:
+    """Return the canonical database path owned by repository root `root`."""
+    return root / DB_DIR_NAME / DB_FILE_NAME
+
+
+def _find_db_upwards(start: Path) -> Optional[Path]:
+    """
+    Search `start` and its ancestors for an existing repository database.
+
+    This is what stops a non-git subdirectory scan from creating a second,
+    nested database: `scan /proj/src` finds /proj's existing database rather
+    than minting /proj/src/.codeintel/.  Git repositories never need this —
+    their root is already canonical.
+    """
+    current = start.resolve()
+    while True:
+        candidate = _db_path_for_root(current)
+        if candidate.exists():
+            return candidate
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+def _default_db_path_for_target(target: Path) -> Path:
+    """
+    Return the repository-local default database for `target`.
+
+    `target` is a scan path, a source file, or a directory (typically the cwd
+    for commands with no repository target).  The result never depends on the
+    caller's cwd unless the cwd *is* the target.
+    """
+    anchor = target if target.is_dir() else target.parent
+    anchor = anchor.resolve()
+
+    git_root = _find_git_root(anchor)
+    if git_root is not None:
+        return _db_path_for_root(git_root)
+
+    existing = _find_db_upwards(anchor)
+    if existing is not None:
+        return existing
+
+    return _db_path_for_root(anchor)
+
+
+def _resolve_db_path(db_path: str = "", target: Optional[Path] = None) -> Path:
+    """
+    Resolve the database path for a command.
+
+    db_path — explicit override; when non-empty it is used exactly as given.
+    target  — the repository/source target, when the command has one.  Commands
+              with no target (status, find, drifts, …) pass None and anchor on
+              the cwd.
+    """
+    if db_path:
+        return Path(db_path).expanduser().resolve()
+    anchor = Path.cwd() if target is None else target
+    return _default_db_path_for_target(anchor)
+
+
+def _version_tuple(version: str) -> Tuple[int, ...]:
+    """
+    Parse a dotted version into an int tuple for ordering.
+
+    Version strings must never be compared lexicographically: as text,
+    '1.10.0' sorts below '1.9.0'.  Non-numeric components sort as 0 rather
+    than raising, so a malformed ledger row cannot crash `status`.
+    """
+    parts: List[int] = []
+    for chunk in str(version).strip().split("."):
+        try:
+            parts.append(int(chunk))
+        except ValueError:
+            parts.append(0)
+    return tuple(parts)
 
 
 def _is_column_def(line: str) -> Optional[str]:
@@ -1038,10 +1255,31 @@ class CodeIndexDb:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+
+        # Populated by _migrate_schema / _detect_unknown_migrations.
+        # migration_error: a migration failed or the ledger was rejected.  Held
+        # rather than raised, so that `status` can still open the DB and report
+        # what went wrong.  Write commands refuse (see _open_db).
+        self.migration_error: Optional[str] = None
+        # unknown_migrations: applied/pending/failed ledger rows this scanner has
+        # never heard of — i.e. the DB was written by a NEWER CodeIntel.
+        self.unknown_migrations: List[Dict[str, str]] = []
+
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+
+        self.unknown_migrations = self._detect_unknown_migrations()
+        if self.unknown_migrations:
+            # This database is from the future.  Do not touch it — not the
+            # schema, not the migrations, not even the meta rows.  An older
+            # scanner writing to a newer schema corrupts silently: it cannot
+            # populate columns it does not know exist, so its rows look scanned
+            # but are semantically blank.  Reads are allowed and degrade
+            # visibly; writes are refused in _open_db.
+            return
+
         self._apply_schema()
         self._migrate_schema()
         self._seed()
@@ -1051,15 +1289,209 @@ class CodeIndexDb:
 
     def _apply_schema(self) -> None:
         # executescript issues an implicit COMMIT before running, which is
-        # fine here — we only apply DDL during init.
+        # fine here — we only apply DDL during init.  Every statement in
+        # SCHEMA_SQL is guarded with IF NOT EXISTS, so re-applying the base
+        # schema over an already-migrated database is a no-op and can never
+        # roll a migrated object back to its base definition.
         self._conn.executescript(SCHEMA_SQL)
 
+    @staticmethod
+    def _migrations_tsv_path() -> Path:
+        """
+        The migration TSV that ships beside this scanner.
+
+        This file *is* the scanner's knowledge of the schema: a ledger row whose
+        key is absent from it describes a migration this program has never heard
+        of.  It travels with codeintel.py, so it is located relative to __file__
+        and never relative to the cwd.
+        """
+        return Path(__file__).resolve().with_name("codeintel_migrations.tsv")
+
+    def _known_migration_keys(self) -> Optional[set]:
+        """
+        Return the migration keys this scanner knows, or None if the TSV is
+        absent (in which case we cannot judge what is or is not known).
+        """
+        tsv_path = self._migrations_tsv_path()
+        if not tsv_path.exists():
+            return None
+        try:
+            with tsv_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter="\t")
+                if reader.fieldnames is None or "key" not in reader.fieldnames:
+                    return None
+                return {
+                    (row.get("key") or "").strip()
+                    for row in reader
+                    if (row.get("key") or "").strip()
+                }
+        except OSError:
+            return None
+
+    def _detect_unknown_migrations(self) -> List[Dict[str, str]]:
+        """
+        Return ledger rows whose key this scanner does not know.
+
+        Any such row — applied, pending, or failed — is evidence that a newer
+        CodeIntel has written to this database.  A pending or failed unknown row
+        is if anything worse than a clean applied one: the schema may be halfway
+        through a migration we cannot reason about.
+
+        Returns [] for a fresh database (no ledger yet) and for the case where
+        the TSV is missing, since neither tells us anything.
+        """
+        ledger_exists = self._conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'schema_migration'"
+        ).fetchone()
+        if ledger_exists is None:
+            return []
+
+        known = self._known_migration_keys()
+        if known is None:
+            return []
+
+        rows = self._conn.execute(
+            "SELECT key, version, status FROM schema_migration "
+            "ORDER BY sequence ASC, key ASC"
+        ).fetchall()
+        return [
+            {
+                "key": row["key"],
+                "version": row["version"],
+                "status": row["status"],
+            }
+            for row in rows
+            if row["key"] not in known
+        ]
+
     def _migrate_schema(self) -> None:
-        tsv_path = Path(__file__).resolve().with_name("codeintel_migrations.tsv")
+        tsv_path = self._migrations_tsv_path()
         if not tsv_path.exists():
             return
         migrator = SchemaMigrator(self._conn, applied_by=SCANNER_VERSION)
-        migrator.migrate(tsv_path)
+        try:
+            migrator.migrate(tsv_path)
+        except MigrationError as exc:
+            # Hold, do not raise.  A failed or rejected migration must not make
+            # the database unopenable — `status` is the only way a user finds
+            # out what broke, so it has to be able to get in.  The failing row
+            # is already recorded as 'failed' with its error_text by
+            # SchemaMigrator._apply_one.
+            self.migration_error = str(exc)
+
+    # ------------------------------------------------------------------
+    # Migration state — the single source of truth for "what schema is this?"
+
+    def migration_state(self) -> Dict[str, Any]:
+        """
+        Describe this database's schema as the ledger actually records it.
+
+        The effective schema version is the highest version among *applied*
+        rows, so a pending or failed migration can never inflate it.  Unknown
+        rows are counted toward the effective version deliberately: they are
+        applied schema changes, and reporting a version lower than the database
+        really has would be exactly the dishonesty this method exists to end.
+
+        Falls back to SCHEMA_BASE_VERSION when nothing has been applied — a
+        database with no ledger is, correctly, at the embedded base version.
+        """
+        state: Dict[str, Any] = {
+            "scanner_version":   SCANNER_VERSION,
+            "base_version":      SCHEMA_BASE_VERSION,
+            "effective_version": SCHEMA_BASE_VERSION,
+            "has_ledger":        False,
+            "applied":           0,
+            "pending":           [],
+            "failed":            [],
+            "unknown":           list(self.unknown_migrations),
+            "migration_error":   self.migration_error,
+        }
+
+        ledger_exists = self._conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'schema_migration'"
+        ).fetchone()
+        if ledger_exists is None:
+            return state
+
+        state["has_ledger"] = True
+        rows = self._conn.execute(
+            "SELECT key, version, status, error_text FROM schema_migration "
+            "ORDER BY sequence ASC, key ASC"
+        ).fetchall()
+
+        applied_versions: List[str] = []
+        for row in rows:
+            if row["status"] == "applied":
+                state["applied"] += 1
+                applied_versions.append(row["version"])
+            elif row["status"] == "pending":
+                state["pending"].append({"key": row["key"], "version": row["version"]})
+            elif row["status"] == "failed":
+                state["failed"].append(
+                    {
+                        "key": row["key"],
+                        "version": row["version"],
+                        "error": row["error_text"] or "",
+                    }
+                )
+
+        if applied_versions:
+            state["effective_version"] = max(applied_versions, key=_version_tuple)
+
+        return state
+
+    def writable_refusal(self) -> Optional[str]:
+        """
+        Return why this database must not be written to, or None if it may be.
+
+        Refuse when the DB is from the future (an older scanner cannot populate
+        columns it does not know about, and would write silently-blank rows), or
+        when its migrations are in a broken state (the schema is not what any
+        code here expects).
+
+        The database is a derived cache: it is gitignored and every fact in it
+        can be rebuilt by rescanning.  So refusing costs the user a rescan, not
+        their work — which is why this is a hard refusal with no override flag.
+        """
+        if self.unknown_migrations:
+            highest = max(
+                (m["version"] for m in self.unknown_migrations),
+                key=_version_tuple,
+                default="?",
+            )
+            keys = ", ".join(m["key"] for m in self.unknown_migrations[:3])
+            more = (
+                f" (+{len(self.unknown_migrations) - 3} more)"
+                if len(self.unknown_migrations) > 3
+                else ""
+            )
+            return (
+                f"database was written by a newer CodeIntel and cannot be "
+                f"written to safely.\n"
+                f"  db            : {self.db_path}\n"
+                f"  this scanner  : {SCANNER_VERSION}\n"
+                f"  unknown migrations: {len(self.unknown_migrations)} "
+                f"(highest version {highest})\n"
+                f"    {keys}{more}\n"
+                f"Upgrade codeintel.py, or delete {self.db_path} and rescan."
+            )
+
+        state = self.migration_state()
+        if state["failed"] or state["migration_error"]:
+            detail = state["migration_error"] or ""
+            failed_keys = ", ".join(f["key"] for f in state["failed"])
+            return (
+                f"database has failed migrations and cannot be written to.\n"
+                f"  db     : {self.db_path}\n"
+                f"  failed : {failed_keys or '(see error)'}\n"
+                f"  error  : {detail}\n"
+                f"Run 'status' for detail.  Fix the migration, or delete "
+                f"{self.db_path} and rescan."
+            )
+
+        return None
 
     # ------------------------------------------------------------------
     # Seed: meta rows + design-decision vocabulary
@@ -1070,8 +1502,13 @@ class CodeIndexDb:
         self._conn.commit()
 
     def _seed_meta(self) -> None:
+        # NOTE: no 'effective schema version' is seeded here, deliberately.  It
+        # would be a fourth constant to keep in sync, and it would go stale the
+        # moment a migration ran.  The migration ledger is the only source of
+        # truth for what schema a database actually has; read it via
+        # migration_state().
         rows = [
-            ("schema_version",                  SCHEMA_VERSION),
+            ("schema_base_version",              SCHEMA_BASE_VERSION),
             ("scanner_version",                  SCANNER_VERSION),
             ("source_file.file_hash.algorithm",  "sha256"),
             ("scanner_version.format",           "codeintel <semver>"),
@@ -1082,6 +1519,7 @@ class CodeIndexDb:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
 
     def _seed_design_decisions(self) -> None:
         """
@@ -1303,12 +1741,33 @@ class CodeIndexDb:
     # ------------------------------------------------------------------
     # Scan run
 
-    def create_scan_run(self, branch_id: int) -> int:
+    def create_scan_run(
+        self,
+        branch_id: int,
+        commit_sha: str = "",
+        tree_state: str = "unknown",
+    ) -> int:
+        """
+        Open a scan run, recording the provenance of the facts it will produce.
+
+        An index is a pure function of (source at a commit, extraction behaviour),
+        so these three columns are the cache key that lets an index built
+        elsewhere be reconstructed rather than rebuilt.  See
+        subprojects/CODEINTEL_VERSHOLN.md §3.
+        """
         cur = self._conn.execute(
             "INSERT INTO scan_run"
-            "(branch_id, started_at, scanner_version, status) "
-            "VALUES (?, ?, ?, 'running')",
-            (branch_id, _utcnow(), SCANNER_VERSION),
+            "(branch_id, started_at, scanner_version, extractor_version, "
+            " commit_sha, tree_state, status) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'running')",
+            (
+                branch_id,
+                _utcnow(),
+                SCANNER_VERSION,
+                EXTRACTOR_VERSION,
+                commit_sha,
+                tree_state,
+            ),
         )
         self._conn.commit()
         return cur.lastrowid
@@ -2787,7 +3246,10 @@ class CodeScanner:
         If an exception escapes mid-scan, the scan_run is marked 'failed'
         rather than being left 'running'.
         """
-        scan_run_id = self.db.create_scan_run(self.branch_id)
+        commit_sha, tree_state = _get_git_provenance(self.repo_root)
+        scan_run_id = self.db.create_scan_run(
+            self.branch_id, commit_sha=commit_sha, tree_state=tree_state
+        )
         try:
             return self._scan_body(path, scan_run_id)
         except Exception:
@@ -3277,18 +3739,38 @@ class CodeIntelDbUnionConnection:
 # ---------------------------------------------------------------------------
 
 
-def _open_db(require_existing: bool = False) -> CodeIndexDb:
-    db_path = DEFAULT_DB_PATH
-    if require_existing and not db_path.exists():
+def _open_db(
+    require_existing: bool = False,
+    *,
+    db_path: str = "",
+    target: Optional[Path] = None,
+    for_write: bool = False,
+) -> CodeIndexDb:
+    """
+    Open the database a command should act on.
+
+    db_path  — explicit override, used exactly as given.
+    target   — the scan/source path, for commands that have one.  Commands with
+               no repository target omit it and anchor on the cwd.
+    for_write — refuse to open databases that must not be written to (see
+               CodeIndexDb.writable_refusal).
+    """
+    resolved = _resolve_db_path(db_path, target)
+    if require_existing and not resolved.exists():
         raise CommandError(
-            "no database found.  Run:  python codeintel.py scan <path>"
+            f"no database found at {resolved}.  "
+            f"Run:  python codeintel.py scan <path>"
         )
-    return CodeIndexDb(db_path)
 
+    db = CodeIndexDb(resolved)
 
-def _resolve_db_path(db_path: str) -> Path:
-    """Return the DB path to use: db_path argument if non-empty, else DEFAULT_DB_PATH."""
-    return Path(db_path) if db_path else DEFAULT_DB_PATH
+    if for_write:
+        refusal = db.writable_refusal()
+        if refusal is not None:
+            db.close()
+            raise CommandError(refusal)
+
+    return db
 
 
 # ---------------------------------------------------------------------------
@@ -3657,13 +4139,15 @@ def _registry() -> PublishedCommandRegistry:
 # ---------------------------------------------------------------------------
 
 
-def scan(path: str) -> str:
+def scan(path: str, *, db_path: str = "") -> str:
     """Scan a file or directory tree."""
     scan_path = Path(path).resolve()
     if not scan_path.exists():
         raise CommandError(f"path does not exist: {scan_path}")
 
-    db = _open_db()
+    # The database belongs to the repository being scanned, not to wherever the
+    # caller happens to be standing.
+    db = _open_db(db_path=db_path, target=scan_path, for_write=True)
     repo_slug, root_path, branch_name = _get_repo_info(scan_path)
     repo_id = db.get_or_create_repo(repo_slug, root_path)
     branch_id = db.get_or_create_branch(repo_id, branch_name)
@@ -3687,9 +4171,9 @@ def scan(path: str) -> str:
     )
 
 
-def map_repo() -> str:
+def map_repo(*, db_path: str = "") -> str:
     """Show current entity map."""
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path)
     rows = db.query(
         "SELECT entity_type, qualified_name, file_path, start_line "
         "FROM v_entity_current "
@@ -3713,9 +4197,9 @@ def map_repo() -> str:
     return "\n".join(out)
 
 
-def find(name: str) -> str:
+def find(name: str, *, db_path: str = "") -> str:
     """Find active entities by name (substring match)."""
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path)
     escaped = _like_escape(name)
     rows = db.query(
         "SELECT entity_type, qualified_name, file_path, start_line, end_line "
@@ -3738,22 +4222,80 @@ def find(name: str) -> str:
     return "\n".join(out)
 
 
-def status() -> str:
-    """Show DB health and scan statistics."""
-    db = _open_db(require_existing=True)
+def status(*, db_path: str = "") -> str:
+    """Show DB health, schema versions, and scan statistics."""
+    # Deliberately NOT for_write=True.  status is the diagnostic: if it refused
+    # to run on a broken or from-the-future database, the user would have no
+    # in-tool way to discover what was wrong with it.
+    db = _open_db(require_existing=True, db_path=db_path)
 
-    def _meta(key: str) -> str:
-        rows = db.query("SELECT value FROM meta WHERE key = ?", (key,))
-        return rows[0]["value"] if rows else "?"
-
-    schema_v  = _meta("schema_version")
-    scanner_v = _meta("scanner_version")
+    state = db.migration_state()
 
     out: List[str] = [
-        f"DB path         : {db.db_path}",
-        f"schema_version  : {schema_v}",
-        f"scanner_version : {scanner_v}",
+        f"DB path                  : {db.db_path}",
+        f"scanner_version          : {state['scanner_version']}",
+        f"schema_version_base      : {state['base_version']}  (embedded SCHEMA_SQL)",
     ]
+
+    if state["has_ledger"]:
+        out.append(
+            f"schema_version_effective : {state['effective_version']}  "
+            f"({state['applied']} migrations applied)"
+        )
+    else:
+        out.append(
+            f"schema_version_effective : {state['effective_version']}  "
+            f"(no migration ledger — base schema only)"
+        )
+
+    out.append(
+        f"migrations               : {state['applied']} applied, "
+        f"{len(state['pending'])} pending, {len(state['failed'])} failed, "
+        f"{len(state['unknown'])} unknown"
+    )
+
+    # --- Schema warnings ---------------------------------------------------
+    if state["unknown"]:
+        highest = max(
+            (m["version"] for m in state["unknown"]), key=_version_tuple, default="?"
+        )
+        out.append("")
+        out.append(
+            f"WARNING: {len(state['unknown'])} applied migrations are unknown to "
+            f"this scanner (highest: {highest})."
+        )
+        out.append(
+            "         This database was written by a newer CodeIntel. "
+            "Writes are disabled."
+        )
+        out.append(
+            f"         Upgrade codeintel.py, or delete {db.db_path} and rescan."
+        )
+        for m in state["unknown"]:
+            out.append(f"           unknown  {m['key']}  ({m['version']}, {m['status']})")
+
+    if state["failed"]:
+        out.append("")
+        out.append(
+            f"WARNING: {len(state['failed'])} migrations FAILED. Writes are disabled."
+        )
+        for m in state["failed"]:
+            out.append(f"           failed   {m['key']}  ({m['version']})  {m['error']}")
+
+    if state["pending"]:
+        out.append("")
+        out.append(
+            f"WARNING: {len(state['pending'])} migrations are pending "
+            f"(registered but not applied)."
+        )
+        for m in state["pending"]:
+            out.append(f"           pending  {m['key']}  ({m['version']})")
+
+    if state["migration_error"]:
+        out.append("")
+        out.append(f"WARNING: migration error: {state['migration_error']}")
+
+    out.append("")
 
     repo_rows = db.query(
         "SELECT gr.repo_slug, gr.root_path, gb.branch_name "
@@ -3769,7 +4311,8 @@ def status() -> str:
 
     latest = db.query(
         "SELECT id, status, started_at, finished_at, "
-        "       files_scanned, entities_observed, drifts_detected "
+        "       files_scanned, entities_observed, drifts_detected, "
+        "       commit_sha, tree_state, extractor_version "
         "FROM scan_run "
         "ORDER BY id DESC LIMIT 1"
     )
@@ -3780,6 +4323,19 @@ def status() -> str:
             f"started={sr['started_at']}  finished={sr['finished_at'] or '-'}  "
             f"files={sr['files_scanned']}  entities={sr['entities_observed']}  "
             f"drifts={sr['drifts_detected']}"
+        )
+        commit = sr["commit_sha"] or "(none)"
+        short = commit[:12] if sr["commit_sha"] else commit
+        out.append(
+            f"  provenance    : commit={short}  tree={sr['tree_state']}  "
+            f"extractor={sr['extractor_version'] or '?'}"
+        )
+        # Only a clean tree at a named commit is reproducible from its cache key,
+        # and therefore safe to publish to a shared index cache.
+        cacheable = bool(sr["commit_sha"]) and sr["tree_state"] == "clean"
+        out.append(
+            f"  cacheable     : {'yes' if cacheable else 'no'}"
+            + ("" if cacheable else "  (not reproducible from a commit alone)")
         )
     else:
         out.append("latest scan run : none")
@@ -3814,14 +4370,14 @@ def status() -> str:
     return "\n".join(out)
 
 
-def orient(name: str) -> str:
+def orient(name: str, *, db_path: str = "") -> str:
     """
     Show rich orientation info for an entity (agent use).
 
     Agent-facing entity lookup. Returns rich orientation information for each
     active entity whose qualified_name or name matches the search term.
     """
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path)
     escaped = _like_escape(name)
 
     rows = db.query(
@@ -3899,9 +4455,9 @@ def orient(name: str) -> str:
     return "\n\n".join(parts)
 
 
-def drifts(scope: str = "open") -> str:
+def drifts(scope: str = "open", *, db_path: str = "") -> str:
     """List drift events by scope: open, latest, or all."""
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path)
 
     scope_norm = scope.strip().lower()
     if scope_norm == "open":
@@ -3980,9 +4536,11 @@ def ack_drift(
     by: str = "human",
     note: str = "",
     resolution: str = "acknowledged",
+    *,
+    db_path: str = "",
 ) -> str:
     """Acknowledge a drift event and record acknowledgement metadata."""
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path, for_write=True)
     if not db.drift_event_exists(drift_event_id):
         db.close()
         raise CommandError(f"drift event id not found: {drift_event_id}")
@@ -4002,9 +4560,11 @@ def ignore_drift(
     drift_event_id: int,
     by: str = "human",
     note: str = "",
+    *,
+    db_path: str = "",
 ) -> str:
     """Mark a drift event as ignored with acknowledgement metadata."""
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path, for_write=True)
     if not db.drift_event_exists(drift_event_id):
         db.close()
         raise CommandError(f"drift event id not found: {drift_event_id}")
@@ -4020,7 +4580,7 @@ def ignore_drift(
     return f"Ignored drift id={drift_event_id}."
 
 
-def stale() -> str:
+def stale(*, db_path: str = "") -> str:
     """
     List source files modified since last scan.
 
@@ -4028,7 +4588,7 @@ def stale() -> str:
     file_hash, meaning they have been modified since the last scan.
     Paths are stored repo-relative and resolved against the repo root.
     """
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path)
     rows = db.get_source_files_for_stale()
     db.close()
 
@@ -4127,17 +4687,92 @@ def _extract_source_entity_snapshot(
     return extractor.language_name, normalised
 
 
+class _LookupError(Exception):
+    """
+    A repo/branch/file lookup failed.  Carries a machine-readable `kind` so
+    validate_source can turn it into a report issue rather than a traceback.
+    """
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def _resolve_branch_id(
+    db: CodeIndexDb, repo_root: Path, branch_name: str
+) -> int:
+    """
+    Resolve (repo_root, branch_name) to a git_branch.id.
+
+    A relative file_path is meaningless on its own: two repositories, or two
+    branches of one repository, can each hold a 'utils.py'.  Every source-file
+    lookup must therefore be scoped by repository root AND branch, and must
+    never fall back to "the first row that matches the path".
+
+    Raises _LookupError with a specific kind when the repo or branch is absent.
+    """
+    # Compare resolved paths, not raw strings: the stored root_path was written
+    # by a scan that may have used a different spelling of the same directory.
+    wanted = repo_root.resolve()
+    repo_rows = db.query("SELECT id, repo_slug, root_path FROM git_repo")
+
+    matches = [
+        row for row in repo_rows
+        if Path(row["root_path"]).resolve() == wanted
+    ]
+
+    if not matches:
+        known = ", ".join(sorted({r["root_path"] for r in repo_rows})) or "(none)"
+        raise _LookupError(
+            "repo_not_in_db",
+            f"repository {str(wanted)!r} is not present in this database.  "
+            f"Repositories in this DB: {known}.  "
+            f"Run 'scan' on this repository first.",
+        )
+    if len(matches) > 1:
+        raise _LookupError(
+            "ambiguous_repo",
+            f"repository root {str(wanted)!r} matches {len(matches)} git_repo "
+            f"rows; the database is inconsistent.",
+        )
+
+    repo_id = matches[0]["id"]
+
+    branch_rows = db.query(
+        "SELECT id, branch_name FROM git_branch WHERE repo_id = ?",
+        (repo_id,),
+    )
+    for row in branch_rows:
+        if row["branch_name"] == branch_name:
+            return int(row["id"])
+
+    known_branches = ", ".join(sorted(r["branch_name"] for r in branch_rows)) or "(none)"
+    raise _LookupError(
+        "branch_not_in_db",
+        f"branch {branch_name!r} has not been scanned in this database.  "
+        f"Branches present for this repository: {known_branches}.  "
+        f"Scan this branch, or pass --branch <name> to validate against one "
+        f"of the branches listed above.",
+    )
+
+
 def _load_db_entity_snapshot(
-    db: CodeIndexDb, file_path: str
+    db: CodeIndexDb, branch_id: int, file_path: str
 ) -> Tuple[Optional[sqlite3.Row], List[Dict[str, Any]]]:
     """
-    Load the source_file row and active entity records for file_path.
-    Read-only; never modifies DB state.
+    Load the source_file row and active entity records for file_path on one
+    specific branch.  Read-only; never modifies DB state.
+
+    source_file is UNIQUE(branch_id, file_path), so this can match at most one
+    row — there is no "first match" to pick.
+
     Returns (source_file_row_or_None, normalised_db_records).
     """
     sf_rows = db.query(
-        "SELECT id, file_hash FROM source_file WHERE file_path = ?",
-        (file_path,),
+        "SELECT id, file_hash FROM source_file "
+        "WHERE branch_id = ? AND file_path = ?",
+        (branch_id, file_path),
     )
     if not sf_rows:
         return None, []
@@ -4341,6 +4976,8 @@ def _format_validation_report_text(report: Dict[str, Any]) -> str:
         f"  source       : {report['source_path']}",
         f"  db           : {report['db_path']}",
         f"  repo root    : {report['repo_root']}",
+        f"  branch       : {report.get('branch', '?')} "
+        f"({report.get('branch_source', '?')})",
         f"  rel path     : {report['repo_relative_path']}",
     ]
 
@@ -4396,7 +5033,8 @@ def _format_validation_report_json(report: Dict[str, Any]) -> str:
 def validate_source(
     path: str,
     *,
-    db_path: str = str(DEFAULT_DB_PATH),
+    db_path: str = "",
+    branch: str = "",
     format: str = "text",
 ) -> str:
     """
@@ -4405,6 +5043,12 @@ def validate_source(
     Extract Python/SQL entities from path using the same extractor logic as
     scan, then compare them with the active DB representation for that file.
     Returns a text report by default, or JSON when format == 'json'.
+
+    The file is located by (repository root, branch, repo-relative path) — never
+    by relative path alone, which is ambiguous across repositories and branches.
+    The branch defaults to the one currently checked out; pass --branch to
+    validate against a different scanned branch (also the way to validate from a
+    detached HEAD, whose 'branch name' is a bare commit SHA).
     """
     if format not in ("text", "json"):
         raise CommandError("format must be text or json")
@@ -4413,15 +5057,16 @@ def validate_source(
     if not source_path.exists():
         raise CommandError(f"path does not exist: {source_path}")
 
-    db_file = Path(db_path)
+    db_file = _resolve_db_path(db_path, source_path)
     if not db_file.exists():
         raise CommandError(
-            f"no database found at {db_path}.  Run:  python codeintel.py scan <path>"
+            f"no database found at {db_file}.  Run:  python codeintel.py scan <path>"
         )
 
-    repo_slug, root_path_str, _branch = _get_repo_info(source_path)
+    repo_slug, root_path_str, detected_branch = _get_repo_info(source_path)
     repo_root = Path(root_path_str)
     rel_path = _repo_relative_path(source_path, repo_root)
+    branch_name = branch or detected_branch
 
     # Build base report skeleton.
     report: Dict[str, Any] = {
@@ -4429,6 +5074,8 @@ def validate_source(
         "db_path": str(db_file),
         "source_path": str(source_path),
         "repo_root": root_path_str,
+        "branch": branch_name,
+        "branch_source": "explicit" if branch else "detected",
         "repo_relative_path": rel_path,
         "file_hash_source": _hash_file(source_path),
         "file_hash_db": None,
@@ -4446,51 +5093,75 @@ def validate_source(
         "issues": [],
     }
 
+    def _finish() -> str:
+        """
+        Tally and render.  Every exit path goes through here, so the summary has
+        the same shape whether validation completed or bailed out early — a JSON
+        consumer never sees a summary missing its issues/errors/warnings keys.
+        """
+        def _count(kind: str) -> int:
+            return sum(1 for i in report["issues"] if i["kind"] == kind)
+
+        report["summary"]["missing_in_db"]          = _count("missing_in_db")
+        report["summary"]["missing_in_source"]      = _count("missing_in_source")
+        report["summary"]["line_range_mismatches"]  = _count("line_range_mismatch")
+        report["summary"]["signature_mismatches"]   = _count("signature_mismatch")
+        report["summary"]["docstring_mismatches"]   = _count("docstring_mismatch")
+        report["summary"]["body_hash_mismatches"]   = _count("body_hash_mismatch")
+
+        report["summary"]["issues"]   = len(report["issues"])
+        report["summary"]["errors"]   = sum(
+            1 for i in report["issues"] if i["severity"] == "error"
+        )
+        report["summary"]["warnings"] = sum(
+            1 for i in report["issues"] if i["severity"] == "warning"
+        )
+        report["ok"] = report["summary"]["issues"] == 0
+
+        if format == "json":
+            return _format_validation_report_json(report)
+        return _format_validation_report_text(report)
+
+    def _fail(kind: str, message: str) -> str:
+        report["issues"].append(
+            {
+                "severity": "error",
+                "kind": kind,
+                "qualified_name": None,
+                "message": message,
+                "details": None,
+            }
+        )
+        return _finish()
+
     # --- Extract source snapshot ----------------------------------------
     try:
         _lang, source_records = _extract_source_entity_snapshot(
             source_path, repo_root
         )
     except CommandError as exc:
-        kind = str(exc).split(":")[0].strip()
-        report["issues"].append(
-            {
-                "severity": "error",
-                "kind": kind,
-                "qualified_name": None,
-                "message": str(exc),
-                "details": None,
-            }
-        )
-        if format == "json":
-            return _format_validation_report_json(report)
-        return _format_validation_report_text(report)
+        return _fail(str(exc).split(":")[0].strip(), str(exc))
 
     report["summary"]["source_entities"] = len(source_records)
 
     # --- Load DB snapshot --------------------------------------------------
     db = CodeIndexDb(db_file)
     try:
-        sf_row, db_records = _load_db_entity_snapshot(db, rel_path)
+        try:
+            branch_id = _resolve_branch_id(db, repo_root, branch_name)
+        except _LookupError as exc:
+            return _fail(exc.kind, exc.message)
+
+        sf_row, db_records = _load_db_entity_snapshot(db, branch_id, rel_path)
     finally:
         db.close()
 
     if sf_row is None:
-        report["issues"].append(
-            {
-                "severity": "error",
-                "kind": "db_file_not_found",
-                "qualified_name": None,
-                "message": (
-                    f"{rel_path!r} not found in DB. "
-                    "Run 'scan' first."
-                ),
-                "details": None,
-            }
+        return _fail(
+            "file_not_scanned_on_branch",
+            f"{rel_path!r} has not been scanned on branch {branch_name!r} "
+            f"of repository {root_path_str!r}.  Run 'scan' first.",
         )
-        if format == "json":
-            return _format_validation_report_json(report)
-        return _format_validation_report_text(report)
 
     report["file_hash_db"] = sf_row["file_hash"]
     report["file_hash_match"] = (
@@ -4516,29 +5187,7 @@ def validate_source(
     issues = _compare_source_and_db_snapshots(source_records, db_records)
     report["issues"].extend(issues)
 
-    # --- Tally summary counts --------------------------------------------
-    def _count(kind: str) -> int:
-        return sum(1 for i in report["issues"] if i["kind"] == kind)
-
-    report["summary"]["missing_in_db"]         = _count("missing_in_db")
-    report["summary"]["missing_in_source"]      = _count("missing_in_source")
-    report["summary"]["line_range_mismatches"]  = _count("line_range_mismatch")
-    report["summary"]["signature_mismatches"]   = _count("signature_mismatch")
-    report["summary"]["docstring_mismatches"]   = _count("docstring_mismatch")
-    report["summary"]["body_hash_mismatches"]   = _count("body_hash_mismatch")
-
-    report["summary"]["issues"]   = len(report["issues"])
-    report["summary"]["errors"]   = sum(
-        1 for i in report["issues"] if i["severity"] == "error"
-    )
-    report["summary"]["warnings"] = sum(
-        1 for i in report["issues"] if i["severity"] == "warning"
-    )
-    report["ok"] = report["summary"]["issues"] == 0
-
-    if format == "json":
-        return _format_validation_report_json(report)
-    return _format_validation_report_text(report)
+    return _finish()
 
 
 # ---------------------------------------------------------------------------
@@ -4996,7 +5645,7 @@ def approve_text_callable(
     body and signature hashes in text_callable_review with status 'approved',
     and returns a confirmation string.
     """
-    db = CodeIndexDb(_resolve_db_path(db_path))
+    db = _open_db(db_path=db_path, for_write=True)
     try:
         return db.approve_text_callable(
             qualified_name, reviewer=reviewer, note=note
@@ -5016,7 +5665,7 @@ def reject_text_callable(
     Records a rejection row in text_callable_review.  Rejected functions
     do not appear in v_text_callable_current.
     """
-    db = CodeIndexDb(_resolve_db_path(db_path))
+    db = _open_db(db_path=db_path, for_write=True)
     try:
         return db.reject_text_callable(
             qualified_name, reviewer=reviewer, note=note
@@ -5071,7 +5720,7 @@ def text_callable_help_json(db_path: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 
-def bootstrap_text_callables() -> str:
+def bootstrap_text_callables(*, db_path: str = "") -> str:
     """Seed approval for the CodeIntel TextCallable management functions.
 
     Approves the bootstrap set of TextCallable management functions using
@@ -5083,7 +5732,7 @@ def bootstrap_text_callables() -> str:
     management functions appear in v_text_callable_candidate with fresh
     hashes.
     """
-    db = _open_db(require_existing=True)
+    db = _open_db(require_existing=True, db_path=db_path, for_write=True)
     try:
         approved, skipped = db.bootstrap_text_callables(
             BOOTSTRAP_TEXT_CALLABLE_QNAMES
@@ -5166,7 +5815,7 @@ def _try_invoke_text_callable(
     }
 
     try:
-        db = CodeIndexDb(DEFAULT_DB_PATH)
+        db = CodeIndexDb(_resolve_db_path())
         rows = db.list_current_text_callables()
         db.close()
     except Exception:
@@ -5239,7 +5888,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return registry.run(args)
 
     # 2. Fall through to approved TextCallable commands when the DB exists.
-    if DEFAULT_DB_PATH.exists():
+    if _resolve_db_path().exists():
         exit_code = _try_invoke_text_callable(command_token, args[1:])
         if exit_code is not None:
             return exit_code

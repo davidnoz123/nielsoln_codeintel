@@ -2295,7 +2295,7 @@ def test_text_callable_self_hosting() -> None:
         tmp = Path(td)
 
         # Scan codeintel.py itself so the management functions are in the DB
-        r_scan = run_ci(["scan", CODEINTEL_PY], tmp)
+        r_scan = run_ci(["scan", CODEINTEL_PY, "--db_path", str(tmp / DB_REL)], tmp)
         _assert("R-F: scan codeintel.py exits 0", r_scan.returncode == 0, r_scan.stderr.strip())
 
         r_boot = run_ci(["bootstrap-text-callables"], tmp)
@@ -2322,7 +2322,7 @@ def test_text_callable_self_hosting() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
 
-        run_ci(["scan", CODEINTEL_PY], tmp)
+        run_ci(["scan", CODEINTEL_PY, "--db_path", str(tmp / DB_REL)], tmp)
         run_ci(["bootstrap-text-callables"], tmp)
 
         # Reject one bootstrap function directly via API
@@ -2363,7 +2363,7 @@ def test_text_callable_self_hosting() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
 
-        run_ci(["scan", CODEINTEL_PY], tmp)
+        run_ci(["scan", CODEINTEL_PY, "--db_path", str(tmp / DB_REL)], tmp)
         run_ci(["bootstrap-text-callables"], tmp)
 
         # text-callable-candidates must route through the TextCallable mechanism
@@ -2392,7 +2392,7 @@ def test_text_callable_self_hosting() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
 
-        run_ci(["scan", CODEINTEL_PY], tmp)
+        run_ci(["scan", CODEINTEL_PY, "--db_path", str(tmp / DB_REL)], tmp)
         run_ci(["bootstrap-text-callables"], tmp)
 
         r_help = run_ci(["text-callable-help-json"], tmp)
@@ -2601,7 +2601,7 @@ def test_text_callable_self_hosting() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
 
-        run_ci(["scan", CODEINTEL_PY], tmp)
+        run_ci(["scan", CODEINTEL_PY, "--db_path", str(tmp / DB_REL)], tmp)
         run_ci(["bootstrap-text-callables"], tmp)
 
         bootstrap_qnames = [
@@ -2632,6 +2632,642 @@ def test_text_callable_self_hosting() -> None:
 
 
 # ---------------------------------------------------------------------------
+# S. Database path resolution, schema-version truthfulness, and repo/branch
+#    scoping of validate-source.
+#
+# Every check in this section fails on the pre-fix implementation, in which:
+#   * SCHEMA_VERSION was a hand-maintained constant ('1.3.0') that had drifted
+#     two releases behind the migrations actually applied;
+#   * validate-source located a file by relative path alone, so any two repos
+#     or branches sharing a 'utils.py' silently validated against whichever row
+#     happened to come first;
+#   * DEFAULT_DB_PATH was cwd-relative, so `scan /elsewhere/repo` wrote its
+#     database beneath the caller's directory rather than the repo's.
+# ---------------------------------------------------------------------------
+
+
+def _load_codeintel():
+    """Import codeintel.py as a module object (for constants and classes)."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("codeintel_s", CODEINTEL_PY)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _mkgit(d: Path, branch: str = "main") -> None:
+    """Make d look like a git repo checked out on `branch`."""
+    (d / ".git").mkdir(parents=True, exist_ok=True)
+    (d / ".git" / "HEAD").write_text(
+        f"ref: refs/heads/{branch}\n", encoding="utf-8"
+    )
+
+
+def _q1_at(db: Path, sql: str, params: tuple = ()):
+    """Query one row from an arbitrary database path."""
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute(sql, params).fetchone()
+    finally:
+        conn.close()
+
+
+def _qall_at(db: Path, sql: str, params: tuple = ()):
+    """Query all rows from an arbitrary database path."""
+    conn = sqlite3.connect(str(db))
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def _exec_at(db: Path, sql: str, params: tuple = ()) -> None:
+    """Execute a statement against an arbitrary database path."""
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _status_field(stdout: str, key: str) -> str:
+    """
+    Return the value of a 'key : value' line from `status` output.
+
+    Splits on the FIRST colon only, so Windows drive letters in the DB path
+    ('C:\\...') do not corrupt the value.
+    """
+    for line in stdout.splitlines():
+        if line.strip().startswith(key):
+            _, _, value = line.partition(":")
+            return value.strip()
+    return ""
+
+
+def test_db_path_and_version_semantics() -> None:
+    print("\nS. DB path resolution, schema versions, repo/branch scoping")
+
+    ci = _load_codeintel()
+
+    # ------------------------------------------------------------------
+    # S1. status reports scanner, base, and effective schema versions truthfully.
+    print("\nS1. status version truthfulness")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp)
+        (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("S1: scan exits 0", r.returncode == 0, r.stderr.strip())
+
+        db = tmp / DB_REL
+        _assert("S1: repo-local DB created", db.exists())
+
+        applied = _qall_at(
+            db, "SELECT version FROM schema_migration WHERE status = 'applied'"
+        )
+        _assert("S1: ledger has applied migrations", len(applied) > 0,
+            "no applied migrations — cannot verify effective version")
+
+        expected_effective = max(
+            (row["version"] for row in applied), key=ci._version_tuple
+        )
+
+        r = run_ci(["status"], tmp)
+        _assert("S1: status exits 0", r.returncode == 0, r.stderr.strip())
+
+        scanner_v   = _status_field(r.stdout, "scanner_version")
+        base_v      = _status_field(r.stdout, "schema_version_base").split()[0]
+        effective_v = _status_field(r.stdout, "schema_version_effective").split()[0]
+
+        _assert_eq("S1: status reports the true scanner version",
+            scanner_v, ci.SCANNER_VERSION)
+        _assert_eq("S1: status reports the embedded base schema version",
+            base_v, ci.SCHEMA_BASE_VERSION)
+        _assert_eq("S1: status reports effective version derived from ledger",
+            effective_v, expected_effective)
+
+        # The regression itself: the effective version must come from the
+        # ledger, not from the base constant.  Pre-fix, status printed the
+        # base constant ('1.3.0') while the DB was actually at 1.5.1.
+        _assert("S1: effective version is ahead of the base version",
+            ci._version_tuple(effective_v) > ci._version_tuple(base_v),
+            f"effective={effective_v} base={base_v} — status may be "
+            f"reporting a constant rather than reading the ledger")
+
+    # ------------------------------------------------------------------
+    # S2. Failed migrations are reported, and disable writes.
+    print("\nS2. Failed migrations")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp)
+        (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        victim = _q1_at(
+            db,
+            "SELECT key FROM schema_migration WHERE status = 'applied' "
+            "ORDER BY sequence DESC, key DESC LIMIT 1",
+        )
+        _assert("S2: found a migration to mark failed", victim is not None)
+        key = victim["key"]
+
+        _exec_at(
+            db,
+            "UPDATE schema_migration "
+            "SET status = 'failed', error_text = 'synthetic failure' "
+            "WHERE key = ?",
+            (key,),
+        )
+
+        r = run_ci(["status"], tmp)
+        _assert("S2: status still runs on a DB with a failed migration",
+            r.returncode == 0, r.stderr.strip())
+        _assert("S2: status reports the failed migration count",
+            "1 failed" in r.stdout, r.stdout[:400])
+        _assert("S2: status names the failed migration key",
+            key in r.stdout, r.stdout[:400])
+        _assert("S2: status says writes are disabled",
+            "Writes are disabled" in r.stdout, r.stdout[:400])
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("S2: scan refuses to write to a DB with a failed migration",
+            r.returncode != 0, "scan should have refused")
+        _assert("S2: scan refusal mentions failed migrations",
+            "failed migration" in (r.stderr + r.stdout).lower(),
+            (r.stderr + r.stdout)[:400])
+
+    # ------------------------------------------------------------------
+    # S3. Pending migrations + an edited (checksum-mismatched) ledger row.
+    print("\nS3. Pending migrations and checksum mismatch")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp)
+        (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        victim = _q1_at(
+            db,
+            "SELECT key FROM schema_migration WHERE status = 'applied' "
+            "ORDER BY sequence DESC, key DESC LIMIT 1",
+        )
+        _assert("S3: found a migration to corrupt", victim is not None)
+        key = victim["key"]
+
+        # Corrupt the checksum AND reset to pending.  On the next open the
+        # migrator rejects the ledger (checksum mismatch) before it applies
+        # anything, so the row genuinely stays pending — which is the only way
+        # a pending row persists in this design.
+        _exec_at(
+            db,
+            "UPDATE schema_migration "
+            "SET checksum = 'deadbeef', status = 'pending' WHERE key = ?",
+            (key,),
+        )
+
+        r = run_ci(["status"], tmp)
+        _assert("S3: status still runs on a rejected ledger",
+            r.returncode == 0, r.stderr.strip())
+        _assert("S3: status reports the pending migration",
+            "1 pending" in r.stdout, r.stdout[:400])
+        _assert("S3: status reports the checksum mismatch",
+            "checksum mismatch" in r.stdout.lower(), r.stdout[:400])
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("S3: scan refuses to write to a DB with a rejected ledger",
+            r.returncode != 0, "scan should have refused")
+
+    # ------------------------------------------------------------------
+    # S4. A database from the future: unknown applied migrations.
+    print("\nS4. Database written by a newer CodeIntel")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp)
+        (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        _exec_at(
+            db,
+            "INSERT INTO schema_migration"
+            "(key, version, sequence, operation, object_name, payload, notes, "
+            " checksum, status, applied_at, applied_by) "
+            "VALUES ('9999_from_the_future', '1.9.0', 9999, 'exec_sql', '', "
+            "        'SELECT 1;', '', 'deadbeef', 'applied', "
+            "        '2099-01-01T00:00:00Z', 'codeintel 1.9.0')",
+        )
+
+        runs_before = _q1_at(db, "SELECT COUNT(*) AS n FROM scan_run")["n"]
+
+        r = run_ci(["status"], tmp)
+        _assert("S4: status still runs on a future DB",
+            r.returncode == 0, r.stderr.strip())
+        _assert("S4: status reports the unknown migration",
+            "9999_from_the_future" in r.stdout, r.stdout[:600])
+        _assert("S4: status says the DB came from a newer CodeIntel",
+            "newer CodeIntel" in r.stdout, r.stdout[:600])
+        _assert("S4: status says writes are disabled",
+            "Writes are disabled" in r.stdout, r.stdout[:600])
+
+        # The unknown migration IS applied schema, so the effective version must
+        # reflect it rather than under-reporting what the DB actually has.
+        effective_v = _status_field(r.stdout, "schema_version_effective").split()[0]
+        _assert_eq("S4: effective version includes the unknown migration",
+            effective_v, "1.9.0")
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("S4: scan refuses to write to a future DB",
+            r.returncode != 0, "scan should have refused")
+        _assert("S4: scan refusal explains why",
+            "newer CodeIntel" in (r.stderr + r.stdout),
+            (r.stderr + r.stdout)[:400])
+
+        runs_after = _q1_at(db, "SELECT COUNT(*) AS n FROM scan_run")["n"]
+        _assert_eq("S4: the refused scan did not mutate the future DB",
+            runs_after, runs_before)
+
+    # ------------------------------------------------------------------
+    # S5. Two repos sharing a relative path do not confuse validate-source.
+    print("\nS5. validate-source across two repositories")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo_a = tmp / "repo_a"
+        repo_b = tmp / "repo_b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        _mkgit(repo_a)
+        _mkgit(repo_b)
+
+        (repo_a / "utils.py").write_text(
+            "def a_only():\n    return 'a'\n", encoding="utf-8")
+        (repo_b / "utils.py").write_text(
+            "def b_only():\n    return 'b'\n", encoding="utf-8")
+
+        # One shared DB — the deliberate --db_path override.  Scan repo_b FIRST
+        # so its source_file row has the lower id: the pre-fix lookup took the
+        # first matching row, so it would resolve repo_a's utils.py to repo_b's
+        # entities and report spurious drift.
+        shared = tmp / "shared.sqlite"
+        run_ci(["scan", str(repo_b), "--db_path", str(shared)], tmp)
+        run_ci(["scan", str(repo_a), "--db_path", str(shared)], tmp)
+
+        n_files = _q1_at(
+            shared, "SELECT COUNT(*) AS n FROM source_file WHERE file_path = 'utils.py'"
+        )["n"]
+        _assert_eq("S5: both repos' utils.py are in the shared DB", n_files, 2)
+
+        for label, repo in (("repo_a", repo_a), ("repo_b", repo_b)):
+            r = run_ci(
+                ["validate-source", str(repo / "utils.py"),
+                 "--db_path", str(shared), "--format", "json"],
+                tmp,
+            )
+            _assert(f"S5: validate-source {label} exits 0",
+                r.returncode == 0, r.stderr.strip())
+            report = json.loads(r.stdout)
+            _assert_eq(f"S5: validate-source resolves {label} to its own repo root",
+                Path(report["repo_root"]).resolve(), repo.resolve())
+            _assert(f"S5: validate-source {label} is CLEAN (no cross-repo confusion)",
+                report["ok"] is True,
+                f"issues={report['issues']}")
+
+    # ------------------------------------------------------------------
+    # S6. Two branches sharing a relative path do not confuse validate-source,
+    #     and --branch overrides the detected branch.
+    print("\nS6. validate-source across two branches")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp, branch="main")
+        util = tmp / "util.py"
+
+        # Branch main holds version A.
+        util.write_text("def util():\n    return 1\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+
+        # Branch feature holds version B.  Same qualified names, different body,
+        # so only the file/body hashes distinguish the branches.
+        _mkgit(tmp, branch="feature")
+        util.write_text("def util():\n    return 2\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+
+        db = tmp / DB_REL
+        n_branches = _q1_at(db, "SELECT COUNT(*) AS n FROM git_branch")["n"]
+        _assert_eq("S6: both branches recorded", n_branches, 2)
+
+        # HEAD is on feature, and the working tree matches feature → CLEAN.
+        # Pre-fix this failed: the lookup took main's row and reported drift.
+        r = run_ci(["validate-source", str(util), "--format", "json"], tmp)
+        _assert("S6: validate-source on feature exits 0",
+            r.returncode == 0, r.stderr.strip())
+        report = json.loads(r.stdout)
+        _assert_eq("S6: detected branch is feature", report["branch"], "feature")
+        _assert_eq("S6: branch was detected, not passed", report["branch_source"], "detected")
+        _assert("S6: feature branch validates CLEAN against its own scan",
+            report["ok"] is True, f"issues={report['issues']}")
+
+        # Switch HEAD to main while the working tree still holds feature's
+        # content → validate-source must now compare against MAIN and report
+        # drift.  This proves the branch is really part of the lookup key.
+        _mkgit(tmp, branch="main")
+        r = run_ci(["validate-source", str(util), "--format", "json"], tmp)
+        report = json.loads(r.stdout)
+        _assert_eq("S6: detected branch is main", report["branch"], "main")
+        _assert("S6: main branch reports drift against feature's working tree",
+            report["ok"] is False)
+        _assert("S6: drift is reported as a file hash mismatch",
+            any(i["kind"] == "file_hash_mismatch" for i in report["issues"]),
+            f"issues={report['issues']}")
+
+        # The escape hatch: --branch overrides detection.
+        r = run_ci(
+            ["validate-source", str(util), "--branch", "feature", "--format", "json"],
+            tmp,
+        )
+        report = json.loads(r.stdout)
+        _assert_eq("S6: --branch overrides the detected branch",
+            report["branch"], "feature")
+        _assert_eq("S6: branch_source records the override",
+            report["branch_source"], "explicit")
+        _assert("S6: --branch feature validates CLEAN",
+            report["ok"] is True, f"issues={report['issues']}")
+
+        # An unknown branch is a clear error, not a silent first-row guess.
+        r = run_ci(
+            ["validate-source", str(util), "--branch", "nosuch", "--format", "json"],
+            tmp,
+        )
+        report = json.loads(r.stdout)
+        _assert("S6: unknown branch is reported as branch_not_in_db",
+            any(i["kind"] == "branch_not_in_db" for i in report["issues"]),
+            f"issues={report['issues']}")
+        _assert("S6: the error lists the branches that DO exist",
+            any("feature" in (i["message"] or "") for i in report["issues"]),
+            f"issues={report['issues']}")
+
+        # The JSON summary must keep its shape on the error paths too.
+        for required in ("issues", "errors", "warnings"):
+            _assert(f"S6: error-path summary still has '{required}'",
+                required in report["summary"],
+                f"summary={report['summary']}")
+
+    # ------------------------------------------------------------------
+    # S7. scan from outside the repo writes the REPO's database, not the cwd's.
+    print("\nS7. scan uses the repo-local DB, not the caller's cwd")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        elsewhere = tmp / "elsewhere"
+        repo.mkdir()
+        elsewhere.mkdir()
+        _mkgit(repo)
+        (repo / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(repo)], elsewhere)
+        _assert("S7: scan from outside the repo exits 0",
+            r.returncode == 0, r.stderr.strip())
+
+        _assert("S7: the repo-local DB was created",
+            (repo / DB_REL).exists(),
+            f"expected {repo / DB_REL}")
+        # The regression: pre-fix, this database appeared under the caller's cwd.
+        _assert("S7: NO database was created under the caller's cwd",
+            not (elsewhere / ".codeintel").exists(),
+            f"unexpected DB at {elsewhere / '.codeintel'}")
+
+        row = _q1_at(repo / DB_REL,
+            "SELECT file_path FROM source_file WHERE file_path = 'mod.py'")
+        _assert("S7: the repo-local DB holds the scanned file", row is not None)
+
+    # ------------------------------------------------------------------
+    # S8. --db_path is used exactly, and touches nothing else.
+    print("\nS8. explicit --db_path is exclusive")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        elsewhere = tmp / "elsewhere"
+        repo.mkdir()
+        elsewhere.mkdir()
+        _mkgit(repo)
+        (repo / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+
+        custom = tmp / "custom.sqlite"
+        r = run_ci(["scan", str(repo), "--db_path", str(custom)], elsewhere)
+        _assert("S8: scan with --db_path exits 0",
+            r.returncode == 0, r.stderr.strip())
+
+        _assert("S8: the custom DB was created", custom.exists())
+        _assert("S8: the repo-local default DB was NOT created",
+            not (repo / DB_REL).exists(),
+            f"unexpected DB at {repo / DB_REL}")
+        _assert("S8: no DB was created under the caller's cwd",
+            not (elsewhere / ".codeintel").exists(),
+            f"unexpected DB at {elsewhere / '.codeintel'}")
+
+        row = _q1_at(custom,
+            "SELECT file_path FROM source_file WHERE file_path = 'mod.py'")
+        _assert("S8: the custom DB holds the scanned file", row is not None)
+
+    # ------------------------------------------------------------------
+    # S9. Repo-local databases still union together — the cross-repo model
+    #     survives the one-DB-per-repo default.
+    print("\nS9. Union across two repo-local databases")
+    with tempfile.TemporaryDirectory() as td_a, tempfile.TemporaryDirectory() as td_b:
+        repo_a = Path(td_a)
+        repo_b = Path(td_b)
+        _mkgit(repo_a)
+        _mkgit(repo_b)
+        (repo_a / "moda.py").write_text("def a_only(): pass\n", encoding="utf-8")
+        (repo_b / "modb.py").write_text("def b_only(): pass\n", encoding="utf-8")
+
+        # Each repo scanned with the default → each owns its own DB.
+        r_a = run_ci(["scan", str(repo_a)], repo_a)
+        r_b = run_ci(["scan", str(repo_b)], repo_b)
+        _assert("S9: repo A scan exits 0", r_a.returncode == 0, r_a.stderr.strip())
+        _assert("S9: repo B scan exits 0", r_b.returncode == 0, r_b.stderr.strip())
+        _assert("S9: repo A owns its own DB", (repo_a / DB_REL).exists())
+        _assert("S9: repo B owns its own DB", (repo_b / DB_REL).exists())
+
+        union = ci.CodeIntelDbUnionConnection([
+            {"name": "repo_a", "root": str(repo_a), "db_path": str(repo_a / DB_REL)},
+            {"name": "repo_b", "root": str(repo_b), "db_path": str(repo_b / DB_REL)},
+        ])
+        try:
+            rows = union.execute(
+                "SELECT qualified_name FROM v_entity_current"
+            ).fetchall()
+            qnames = {r["qualified_name"] for r in rows}
+        finally:
+            union.close()
+
+        _assert("S9: union sees repo A's entities", "moda.a_only" in qnames,
+            f"got {sorted(qnames)}")
+        _assert("S9: union sees repo B's entities", "modb.b_only" in qnames,
+            f"got {sorted(qnames)}")
+
+
+# ---------------------------------------------------------------------------
+# T. Scan provenance — the cache key.
+#
+# An index is a pure function of (source at a commit, extraction behaviour).
+# scan_run therefore records commit_sha, tree_state and extractor_version, so an
+# index can be joined to a compat.json pin and reconstructed rather than rebuilt.
+# See subprojects/CODEINTEL_VERSHOLN.md §3.
+#
+# The load-bearing rule: only a CLEAN tree at a NAMED commit is reproducible from
+# its key, and so only a clean scan may ever be published to a shared cache.
+# ---------------------------------------------------------------------------
+
+
+def _git_available() -> bool:
+    try:
+        r = subprocess.run(["git", "--version"], capture_output=True, timeout=30)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _real_git_repo(tmp: Path) -> str:
+    """Create a real git repo with one commit.  Returns the commit sha."""
+    def g(*args):
+        subprocess.run(["git", "-C", str(tmp), *args],
+                       capture_output=True, text=True, check=True)
+    g("init", "-q")
+    g("config", "user.email", "t@t.test")
+    g("config", "user.name", "T")
+    g("config", "commit.gpgsign", "false")
+    (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+    g("add", "-A")
+    g("commit", "-q", "-m", "initial")
+    return subprocess.run(["git", "-C", str(tmp), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_scan_provenance() -> None:
+    print("\nT. Scan provenance (commit_sha, tree_state, extractor_version)")
+
+    ci = _load_codeintel()
+
+    if not _git_available():
+        _assert("T: git binary available", False,
+            "git not on PATH — provenance cannot be verified")
+        return
+
+    # ------------------------------------------------------------------
+    # T1. A clean tree at a real commit → reproducible, therefore cacheable.
+    print("\nT1. Clean tree")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        sha = _real_git_repo(tmp)
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("T1: scan exits 0", r.returncode == 0, r.stderr.strip())
+
+        db = tmp / DB_REL
+        row = _q1_at(db,
+            "SELECT commit_sha, tree_state, extractor_version, scanner_version "
+            "FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert("T1: scan_run row exists", row is not None)
+
+        _assert_eq("T1: commit_sha is the real HEAD sha", row["commit_sha"], sha)
+        _assert_eq("T1: a committed, unmodified tree is clean",
+            row["tree_state"], "clean")
+        _assert_eq("T1: extractor_version recorded",
+            row["extractor_version"], ci.EXTRACTOR_VERSION)
+        _assert_eq("T1: scanner_version recorded",
+            row["scanner_version"], ci.SCANNER_VERSION)
+
+        # extractor_version must be a DISTINCT concept from scanner_version —
+        # if they were the same string, it would be useless as a cache key.
+        _assert("T1: extractor_version is not just the scanner version",
+            ci.EXTRACTOR_VERSION != ci.SCANNER_VERSION)
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("T1: status shows the commit", sha[:12] in out, out[:600])
+        _assert("T1: status reports a clean tree as cacheable",
+            "cacheable     : yes" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # T2. A dirty tree → NOT reproducible from the commit → not cacheable.
+    print("\nT2. Dirty tree")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        sha = _real_git_repo(tmp)
+
+        # Modify a tracked file without committing.
+        (tmp / "mod.py").write_text("def f(): return 99\n", encoding="utf-8")
+
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+        row = _q1_at(db,
+            "SELECT commit_sha, tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert("T2: scan_run row exists", row is not None)
+
+        # The sha is still recorded — but the tree no longer matches it, which is
+        # exactly why tree_state exists.  Recording the sha alone would be a lie.
+        _assert_eq("T2: commit_sha still recorded", row["commit_sha"], sha)
+        _assert_eq("T2: an uncommitted change makes the tree dirty",
+            row["tree_state"], "dirty")
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("T2: status reports a dirty tree as NOT cacheable",
+            "cacheable     : no" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # T3. Non-git directory → no commit to name; honestly reported as unknown.
+    print("\nT3. Non-git directory")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "mod.py").write_text("def f(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("T3: scan of a non-git dir exits 0", r.returncode == 0, r.stderr.strip())
+
+        row = _q1_at(tmp / DB_REL,
+            "SELECT commit_sha, tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert("T3: scan_run row exists", row is not None)
+        _assert_eq("T3: no commit to name", row["commit_sha"], "")
+        _assert_eq("T3: tree state is honestly unknown, not guessed",
+            row["tree_state"], "unknown")
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("T3: a non-git scan is not cacheable",
+            "cacheable     : no" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # T4. A new commit produces a new provenance record — the key tracks the tree.
+    print("\nT4. Provenance follows the commit")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        sha1 = _real_git_repo(tmp)
+        run_ci(["scan", str(tmp)], tmp)
+
+        (tmp / "mod.py").write_text("def f(): return 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "second"],
+                       capture_output=True)
+        sha2 = subprocess.run(["git", "-C", str(tmp), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        _assert("T4: the second commit has a different sha", sha1 != sha2)
+
+        run_ci(["scan", str(tmp)], tmp)
+
+        rows = _qall_at(tmp / DB_REL,
+            "SELECT commit_sha, tree_state FROM scan_run ORDER BY id")
+        _assert("T4: two scan runs recorded", len(rows) == 2, f"got {len(rows)}")
+        _assert_eq("T4: first run pinned to the first commit",
+            rows[0]["commit_sha"], sha1)
+        _assert_eq("T4: second run pinned to the second commit",
+            rows[1]["commit_sha"], sha2)
+        _assert("T4: both runs were clean",
+            all(r["tree_state"] == "clean" for r in rows))
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -2659,6 +3295,8 @@ def main() -> None:
     test_text_callable_from_row()
     test_text_callable_union_isolation()
     test_text_callable_self_hosting()
+    test_db_path_and_version_semantics()
+    test_scan_provenance()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

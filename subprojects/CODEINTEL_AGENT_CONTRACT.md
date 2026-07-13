@@ -34,6 +34,10 @@ When `stale` reports current, agents may trust these from CodeIntel:
 - `docstring`
 - open drifts
 
+A `file_path` is only meaningful together with its repository and branch: two
+repositories, or two branches of one repository, may each hold a `utils.py`.
+Agents must not look an entity up by relative path alone.
+
 ## 4. What agents must not assume from CodeIntel alone
 
 - full implementation logic
@@ -99,6 +103,48 @@ stale checks, and vanished-file detection.
 Subdirectory scans only check files under that subdirectory's prefix for
 vanished-file detection.  Files outside the prefix are never marked removed
 by a subdirectory scan.
+
+### 9a. Database location
+
+Each repository owns one database:
+
+```
+<repo-root>/.codeintel/codeintel.sqlite
+```
+
+The database is chosen from the **scan target's** repo root, not from the
+caller's current working directory.  `python codeintel.py scan /projects/repo-a`
+uses `/projects/repo-a/.codeintel/codeintel.sqlite` no matter where it is
+launched from.
+
+Commands with no repository target (`status`, `find`, `orient`, `drifts`,
+`stale`, `map`) anchor on the repo root enclosing the cwd.
+
+`--db_path` overrides this everywhere and is used exactly as given.  It exists
+for tests, migrations, automation, and unusual layouts.  It is **not** an
+invitation to consolidate repositories into one shared database — scanning never
+does that.  Cross-repository queries are served by `CodeIntelDbUnionConnection`,
+which opens several repository-local databases read-only.
+
+### 9b. Schema versions
+
+Three distinct versions exist; `status` reports all three:
+
+| Value | Meaning |
+|---|---|
+| `scanner_version` | the CodeIntel program version |
+| `schema_version_base` | the version of the embedded base schema |
+| `schema_version_effective` | the schema the database actually has, derived from the applied rows of its migration ledger |
+
+Only the effective version describes a given database.  It is read from the
+ledger, never from a constant.
+
+A database carrying migrations this scanner does not know about was written by a
+**newer** CodeIntel.  Reads are allowed and degrade visibly; **writes are
+refused**, because an older scanner cannot populate columns it does not know
+exist and would write silently-blank rows.  The same refusal applies when
+migrations have failed.  The database is a derived cache: the remedy is to
+upgrade `codeintel.py`, or delete the database and rescan.
 
 ## 10. Call observations
 
