@@ -250,12 +250,33 @@ Ordered by dependency.  Each step is useful on its own.
 2. ~~**Repo identity = git remote URL**~~ — DONE.  `git_repo.remote_url`, normalised
    (ssh/scp/https spellings converge) and **credential-stripped** — versholn injects
    a PAT into clone URLs, and the index is a shared, published artefact.
-3. **Read `compat.json` as the repo registry** (§5).  The join key now exists.
-4. **`codeintel collisions`** — the first real cross-repo query: qualified names
-   and top-level module names appearing in more than one repo.  Directly serves
+3. ~~**Read `compat.json` as the repo registry**~~ (§5) — DONE.  `codeintel registry`
+   joins the workspace to the compat record by remote URL, and reports each repo as
+   in sync / off-pin / not indexed / not cloned / not pinned.
+4. ~~**`codeintel collisions`**~~ — DONE.  The first real cross-repo query: qualified
+   names and top-level module names appearing in more than one repo.  Directly serves
    versholn, whose flat `sys.path` (`_prepend_path` per repo) means two repos with
    a top-level `utils.py` **silently shadow each other**.  Also a prerequisite for
    repo-qualified TextCallable naming (§6).
+
+   Two things worth knowing about the implementation:
+
+   * It distinguishes **shadowing** from **merging**.  A top-level `utils.py`
+     (module) or `pkg/__init__.py` (regular package) claimed twice means the first
+     repo on the path wins and the second's code is *unreachable*.  A `tests/`
+     directory with no `__init__.py` is a namespace package: both repos' copies
+     *merge*.  Reporting both as "collision" without saying which would tell an
+     agent that something is wrong but not what would happen.
+   * It is the first consumer of `CodeIntelDbUnionConnection`, which was until now
+     unwired (§9-Withdrawn).  Every cross-repo query must scope each peer database
+     to **one branch** — `v_entity_current` is not branch-scoped, so a database that
+     has seen two branches reports the repo colliding with *itself*, and a name that
+     lives only on a stale branch is reported as colliding with a live one.  The
+     branch scoped to is the one the head scan indexed, so `collisions` and
+     `registry` can never disagree about what a peer contains.  Shared by both
+     queries as `_HEAD_BRANCH_CTE`; this is the same class of bug that
+     `validate-source` had (§9-A) and any future cross-repo query will have it too.
+
 5. **Canonical dump / import** — content-derived IDs, natural-key ordering (§4),
    fragments referenced via `vshn://` (§7).
 6. **Import observations, then delete `check_imports`** from versholn (§2).
@@ -339,7 +360,7 @@ Recorded so they are not mistaken for open questions.
 | P2 | **Three-tier lazy freshness** (repo HEAD sha → file mtime/size → entity body hash) | Designed, not built.  Key asymmetry: lazy verification is sound for **hits**, unsound for **misses** — a stale index can answer "no, that doesn't exist anywhere," which for a reuse tool is the failure mode that matters.  Report index staleness in the result. |
 | P3 | **Derive `versholn.toml` `[deps]`** from CodeIntel import observations instead of hand-declaring them | Opportunity, not conflict.  Wait for step 6 (import observations). |
 | P4 | **CodeIntel as versholn's "second consumer"**, unblocking the deferred compat-promotion pipeline | `VERSHOLN.md:487` defers promotion until a second consumer exists.  Revisit once steps 3-5 land. |
-| P5 | **Structural hash** (AST shape with identifiers stripped) for near-duplicate detection → `codeintel similar` | The reuse payoff, but it needs the union query layer first (step 4). |
+| P5 | **Structural hash** (AST shape with identifiers stripped) for near-duplicate detection → `codeintel similar` | The reuse payoff.  The union query layer it needed now exists and is wired (step 4); `similar` is the next cross-repo query, and can reuse `_HEAD_BRANCH_CTE`. |
 | P6 | **TextCallable risk tiers** from `symbol_observation` (does this function reach `subprocess`/`os`/`requests`?) | Needed before TextCallable scales past per-function approval.  Not before repo-qualified naming (step 4). |
 | P7 | CodeIntel hygiene: latest-`entity_location` subquery duplicated 6×; `approve`/`reject` twins; 200-line functions | Real, but pure hygiene.  Do it when touching those files anyway. |
 | P8 | `status`/`stale` re-SHA256 every tracked file | Fine at one repo, unpleasant at 163.  Subsumed by P2's mtime tier. |
@@ -348,7 +369,7 @@ Recorded so they are not mistaken for open questions.
 
 | Claim | Correction |
 |---|---|
-| "`CodeIntelDbUnionConnection` and the TextCallable registry are ~600 lines of dead code — cut them" | **Wrong.**  The union connection is the keystone of the polyrepo thesis; TextCallable is the product.  They were unwired, not dead. |
+| "`CodeIntelDbUnionConnection` and the TextCallable registry are ~600 lines of dead code — cut them" | **Wrong.**  The union connection is the keystone of the polyrepo thesis; TextCallable is the product.  They were unwired, not dead — and as of step 4 the union connection is no longer even unwired: `collisions` is its first production consumer. |
 | "Replace TextCallable with explicit entry-point extraction (argparse/MCP decorators)" | **Wrong** — that is the boring version.  Inferring universal callability from the signature is the better idea. |
 | "Measure the tokens `orient` saves versus reading the file" | Wrong yardstick.  It measures the case where the index is least valuable.  At 163 repos the query is not *expensive* to answer by reading — it is **impossible**.  Measure reach and latency. |
 | "Invocation must be out-of-process per repo (dependency conflict)" | Withdrawn.  versholn's ban on module-level third-party imports (`check_imports`) makes module import cheap and side-effect-free, and one pinned version set removes the conflict by fiat.  In-process invocation is viable.  Out-of-process remains the **escape hatch** for the one repo that cannot conform. |

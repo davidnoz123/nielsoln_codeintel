@@ -211,3 +211,30 @@ Ordinary local variable traffic is intentionally not recorded.  Local binders
 may be collected internally only to suppress noise.  Agents must still read
 source before editing or reasoning about implementation details, local
 dataflow, or runtime binding semantics.
+
+## 13. Cross-repo name collisions
+
+`collisions` answers the question §3 raises: two repos may each hold a `utils.py`,
+so which name belongs to whom?  Every repo root is on `sys.path`, so the repos
+share one top-level namespace.
+
+Agents may trust:
+
+- **which** repos claim a top-level name, and whether the name **shadows**
+  (a module or a regular package — the first repo on the path wins, and the
+  others are simply never imported) or **merges** (a namespace package — every
+  repo contributes);
+- which qualified names are defined in more than one repo.
+
+Agents must not assume:
+
+- **which** repo wins a shadowed name.  That is decided by `sys.path` order at
+  runtime, which CodeIntel does not observe.  It reports that a name is
+  contested, never who takes it.
+- that a clean report means no collisions exist.  It means none exist **among
+  the indexed repos**.  Unindexed repos are listed under `skipped`, and an agent
+  reasoning about reachability must read that list, not just the collision list.
+
+Each repo is scoped to the branch its head scan indexed — the same branch
+`registry` reports on.  A name that exists only on some other branch of a peer
+is not a collision, because nobody can import it.

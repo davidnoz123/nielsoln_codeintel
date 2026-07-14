@@ -4927,6 +4927,304 @@ def registry(
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Cross-repo queries
+#
+# The first command that reads more than one repository's index.  It reads peers
+# through CodeIntelDbUnionConnection — read-only, one DB opened per query — and
+# never through CodeIndexDb, which would migrate someone else's database as a
+# side effect of looking at it.
+#
+# Every cross-repo query must scope each database to ONE branch.  v_entity_current
+# is not branch-scoped: a database that has seen two branches (or historical test
+# data) holds both, so an unscoped query reports a repo colliding with ITSELF.
+# The branch scoped to is the one the head scan indexed — the same branch
+# `registry` reports on, so the two commands can never disagree.
+# ---------------------------------------------------------------------------
+
+# Scope a peer database to the branch its most recent completed scan indexed.
+_HEAD_BRANCH_CTE = """
+WITH head AS (
+    SELECT branch_id FROM scan_run
+    WHERE status = 'complete'
+    ORDER BY id DESC LIMIT 1
+)
+"""
+
+
+def _collision_repos(ws_root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """
+    The workspace repos that can take part in a cross-repo query, and why the
+    others cannot.
+
+    A repo qualifies only if it has a readable index with a completed scan.  An
+    unindexed or unusable peer is REPORTED, never silently dropped: a collision
+    report that quietly omits half the workspace is worse than no report, because
+    absence of a collision reads as proof there isn't one.
+
+    Repos with no remote are still included.  Identity-by-URL is what joins an
+    index to compat.json, but shadowing is a property of the local flat sys.path:
+    a repo nobody has published still shadows the repo next to it.
+    """
+    repos: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    seen_url: Dict[str, str] = {}
+
+    for root in _workspace_repos(ws_root):
+        url = _get_remote_url(root)
+        if url and url in seen_url:
+            skipped.append(
+                f"{root.name}: same identity as {seen_url[url]} ({url}) — "
+                f"two checkouts of one repo cannot collide with each other"
+            )
+            continue
+
+        db_file = _db_path_for_root(root)
+        head = _read_peer_index(db_file)
+        if head is None:
+            skipped.append(f"{root.name}: not indexed — run `codeintel scan {root}`")
+            continue
+        if "error" in head:
+            skipped.append(f"{root.name}: {head['error']}")
+            continue
+
+        if url:
+            seen_url[url] = root.name
+        repos.append(
+            {
+                "name":       root.name,
+                "root":       str(root),
+                "db_path":    str(db_file),
+                "url":        url,
+                "tree_state": head["tree_state"],
+            }
+        )
+
+    return repos, skipped
+
+
+def _top_level_names(files: List[str]) -> Dict[str, str]:
+    """
+    Map each importable top-level name a repo contributes to sys.path, to how it
+    behaves when another repo contributes the same name.
+
+    versholn puts every repo root on sys.path (`_prepend_path`), so the top-level
+    names are the entries AT the repo root:
+
+        utils.py          -> module     'utils'      first on the path WINS
+        pkg/__init__.py   -> package    'pkg'        first on the path WINS
+        pkg/thing.py      -> namespace  'pkg'        both repos MERGE
+
+    The module/package/namespace distinction is not pedantry — it is the
+    difference between one repo's code being unreachable and two repos' code
+    being interleaved.  Reporting both as "collision" without saying which would
+    tell an agent that something is wrong but not what would happen.
+    """
+    names: Dict[str, str] = {}
+    for path in files:
+        parts = path.split("/")
+        if len(parts) == 1:
+            if path.endswith(".py"):
+                names[path[:-3]] = "module"
+            continue
+        head = parts[0]
+        if len(parts) == 2 and parts[1] == "__init__.py":
+            names[head] = "package"
+        elif names.get(head) != "package":
+            names[head] = "namespace"
+    return names
+
+
+def collisions(
+    *, workspace: str = "", kind: str = "all", format: str = "text"
+) -> str:
+    """Show names defined in more than one repo — what shadows what on a flat sys.path.
+
+    versholn prepends every repo root to sys.path, so the repos share ONE top-level
+    namespace.  Two repos with a top-level `utils.py` do not conflict loudly; the
+    first on the path silently wins and the second's code is never imported.  This
+    command is the only way to see that before it bites.
+
+    Two kinds of collision, which answer different questions:
+
+      module     a top-level importable name (module, package, or namespace package)
+                 claimed by more than one repo.  This is the one that SHADOWS.
+      qualified  the same qualified_name defined in more than one repo.  Usually a
+                 consequence of a module collision; on its own it means an agent
+                 asking `find` for a bare name gets more than one true answer.
+
+    Scans the whole workspace, not only what compat.json pins: a repo that is merely
+    present still sits on sys.path.  Unindexed repos are listed as skipped, never
+    silently ignored.
+    """
+    if kind not in ("all", "module", "qualified"):
+        raise CommandError("kind must be all, module, or qualified")
+    if format not in ("text", "json"):
+        raise CommandError("format must be text or json")
+
+    ws_root = _resolve_workspace_root(workspace)
+    repos, skipped = _collision_repos(ws_root)
+
+    warnings: List[str] = list(skipped)
+    for r in repos:
+        if r["tree_state"] != "clean":
+            warnings.append(
+                f"{r['name']}: indexed from a modified tree — its names may not "
+                f"match its committed code"
+            )
+
+    report: Dict[str, Any] = {
+        "workspace":     str(ws_root),
+        "repos":         [r["name"] for r in repos],
+        "skipped":       skipped,
+        "warnings":      warnings,
+        "module":        [],
+        "qualified":     [],
+        "summary":       {"repos": len(repos), "skipped": len(skipped),
+                          "module": 0, "shadowing": 0, "qualified": 0},
+    }
+
+    if len(repos) < 2:
+        report["summary"]["note"] = "fewer than two indexed repos — nothing to compare"
+        if format == "json":
+            return json.dumps(report, indent=2, default=str)
+        lines = [f"workspace : {ws_root}", ""]
+        lines.append(
+            f"Only {len(repos)} indexed repo(s) in the workspace — nothing to compare."
+        )
+        for s in skipped:
+            lines.append(f"  skipped : {s}")
+        return "\n".join(lines)
+
+    conn = CodeIntelDbUnionConnection(repos)
+    try:
+        if kind in ("all", "module"):
+            rows = conn.query(
+                _HEAD_BRANCH_CTE
+                + "SELECT :__repo_name AS repo, sf.file_path AS file_path "
+                  "FROM source_file sf "
+                  "WHERE sf.branch_id = (SELECT branch_id FROM head) "
+                  "AND sf.language = 'python'"
+            )
+            files_by_repo: Dict[str, List[str]] = {}
+            for row in rows:
+                files_by_repo.setdefault(row["repo"], []).append(row["file_path"])
+
+            claims: Dict[str, Dict[str, str]] = {}
+            for repo_name, files in files_by_repo.items():
+                for name, how in _top_level_names(files).items():
+                    claims.setdefault(name, {})[repo_name] = how
+
+            for name in sorted(claims):
+                by_repo = claims[name]
+                if len(by_repo) < 2:
+                    continue
+                # A name shadows unless EVERY claimant contributes it as a namespace
+                # package; those merge rather than displace one another.
+                shadows = any(how != "namespace" for how in by_repo.values())
+                report["module"].append(
+                    {
+                        "name":    name,
+                        "shadows": shadows,
+                        "repos":   [
+                            {"repo": r, "kind": by_repo[r]} for r in sorted(by_repo)
+                        ],
+                    }
+                )
+
+        if kind in ("all", "qualified"):
+            rows = conn.query(
+                _HEAD_BRANCH_CTE
+                + "SELECT :__repo_name AS repo, v.qualified_name, v.entity_type, "
+                  "v.file_path, v.start_line "
+                  "FROM v_entity_current v "
+                  "WHERE v.branch_id = (SELECT branch_id FROM head) "
+                  "AND v.file_path IS NOT NULL"
+            )
+            by_qname: Dict[str, List[Dict[str, Any]]] = {}
+            for row in rows:
+                by_qname.setdefault(row["qualified_name"], []).append(row)
+
+            for qname in sorted(by_qname):
+                sites = by_qname[qname]
+                if len({s["repo"] for s in sites}) < 2:
+                    continue
+                report["qualified"].append(
+                    {
+                        "qualified_name": qname,
+                        "sites": [
+                            {
+                                "repo":        s["repo"],
+                                "entity_type": s["entity_type"],
+                                "file_path":   s["file_path"],
+                                "start_line":  s["start_line"],
+                            }
+                            for s in sorted(
+                                sites,
+                                key=lambda s: (s["repo"], s["file_path"], s["start_line"] or 0),
+                            )
+                        ],
+                    }
+                )
+    finally:
+        conn.close()
+
+    report["summary"].update(
+        {
+            "module":    len(report["module"]),
+            "shadowing": sum(1 for c in report["module"] if c["shadows"]),
+            "qualified": len(report["qualified"]),
+        }
+    )
+
+    if format == "json":
+        return json.dumps(report, indent=2, default=str)
+
+    out: List[str] = [
+        f"workspace : {ws_root}",
+        f"repos     : {len(repos)} indexed ({', '.join(r['name'] for r in repos)})",
+    ]
+    for w in warnings:
+        out.append(f"WARNING   : {w}")
+
+    if kind in ("all", "module"):
+        out.append("")
+        out.append("TOP-LEVEL NAMES CLAIMED BY MORE THAN ONE REPO")
+        out.append("  (every repo root is on sys.path — for a module or package,")
+        out.append("   the first repo on the path wins and the rest are unreachable)")
+        out.append("")
+        if not report["module"]:
+            out.append("  none")
+        else:
+            for c in report["module"]:
+                effect = "SHADOWS" if c["shadows"] else "merges"
+                kinds = ", ".join(f"{r['repo']} ({r['kind']})" for r in c["repos"])
+                out.append(f"  {c['name']:<24} {effect:<8} {kinds}")
+
+    if kind in ("all", "qualified"):
+        out.append("")
+        out.append("QUALIFIED NAMES DEFINED IN MORE THAN ONE REPO")
+        out.append("")
+        if not report["qualified"]:
+            out.append("  none")
+        else:
+            for c in report["qualified"]:
+                out.append(f"  {c['qualified_name']}")
+                for s in c["sites"]:
+                    line = f":{s['start_line']}" if s["start_line"] is not None else ""
+                    out.append(
+                        f"      [{s['entity_type']}] {s['repo']}/{s['file_path']}{line}"
+                    )
+
+    s = report["summary"]
+    out.append("")
+    out.append(
+        f"  {s['module']} top-level collision(s), {s['shadowing']} shadowing; "
+        f"{s['qualified']} qualified-name collision(s)"
+    )
+    return "\n".join(out)
+
+
 def status(*, db_path: str = "") -> str:
     """Show DB health, schema versions, and scan statistics."""
     # Deliberately NOT for_write=True.  status is the diagnostic: if it refused
@@ -6523,6 +6821,7 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "validate-source":          validate_source,
     "validate_source":          validate_source,
     "registry":                 registry,
+    "collisions":               collisions,
     # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
     # problem of approving the management functions before any TextCallable is
     # approved.  The 5 management functions themselves are NOT listed here —

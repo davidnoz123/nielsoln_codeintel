@@ -4116,6 +4116,182 @@ def test_file_provenance() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _make_repo_with(path: Path, url: str, files: dict) -> str:
+    """A real git repo with an origin, holding `files` (repo-relative -> content)."""
+    path.mkdir(parents=True, exist_ok=True)
+    _real_git_repo(path)
+    (path / ".gitignore").write_text(".codeintel/\n", encoding="utf-8")
+    for rel, body in files.items():
+        f = path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body, encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], capture_output=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"],
+                   capture_output=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", url],
+                   capture_output=True)
+    return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_collisions() -> None:
+    print("\nY. Cross-repo collisions (flat sys.path shadowing)")
+
+    if not _git_available():
+        _assert("Y: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        # repo_a and repo_b both claim top-level `utils` and `pkg`, and both
+        # contribute a `tests` namespace package.  repo_c claims nothing shared.
+        _make_repo_with(tmp / "repo_a", "https://github.com/t/repo_a.git", {
+            "utils.py":        "def run(): pass\n",
+            "pkg/__init__.py": "VERSION = 1\n",
+            "tests/test_a.py": "def helper_a(): pass\n",
+        })
+        _make_repo_with(tmp / "repo_b", "https://github.com/t/repo_b.git", {
+            "utils.py":        "def run(): pass\n",
+            "pkg/__init__.py": "VERSION = 2\n",
+            "tests/test_b.py": "def helper_b(): pass\n",
+        })
+        _make_repo_with(tmp / "repo_c", "https://github.com/t/repo_c.git", {
+            "solo.py": "def only_c(): pass\n",
+        })
+
+        for name in ("repo_a", "repo_b", "repo_c"):
+            run_ci(["scan", str(tmp / name)], home)
+
+        r = run_ci(["collisions", "--workspace", str(tmp), "--format", "json"], home)
+        _assert("Y1: collisions exits 0", r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        mods = {c["name"]: c for c in rep["module"]}
+
+        # --- Y1. A top-level module claimed twice SHADOWS -------------------
+        _assert("Y1: `utils` is reported as a collision", "utils" in mods)
+        _assert("Y1: `utils` shadows — the second repo is unreachable",
+            mods.get("utils", {}).get("shadows") is True)
+        _assert_eq("Y1: both claimants are named",
+            sorted(r_["repo"] for r_ in mods["utils"]["repos"]), ["repo_a", "repo_b"])
+        _assert_eq("Y1: and it is reported as a module",
+            mods["utils"]["repos"][0]["kind"], "module")
+
+        # --- Y2. A regular package shadows; a namespace package merges -------
+        _assert("Y2: a doubly-claimed package shadows",
+            mods.get("pkg", {}).get("shadows") is True)
+        _assert_eq("Y2: ...and is reported as a package, not a module",
+            mods["pkg"]["repos"][0]["kind"], "package")
+        _assert("Y2: `tests` is reported (both repos claim it)", "tests" in mods)
+        _assert("Y2: ...but namespace packages MERGE — they do not shadow",
+            mods["tests"]["shadows"] is False)
+        _assert_eq("Y2: ...and are reported as namespace",
+            mods["tests"]["repos"][0]["kind"], "namespace")
+
+        # --- Y3. A name only one repo claims is not a collision --------------
+        _assert("Y3: a uniquely-owned module is not reported", "solo" not in mods)
+
+        # --- Y4. Qualified names colliding across repos ----------------------
+        quals = {c["qualified_name"]: c for c in rep["qualified"]}
+        _assert("Y4: `utils.run` collides across repos", "utils.run" in quals)
+        _assert_eq("Y4: both definition sites are given",
+            sorted(s["repo"] for s in quals["utils.run"]["sites"]),
+            ["repo_a", "repo_b"])
+        _assert("Y4: each site carries a file and a line",
+            all(s["file_path"] and s["start_line"] for s in quals["utils.run"]["sites"]))
+        _assert("Y4: a uniquely-owned qualified name is not reported",
+            "solo.only_c" not in quals)
+
+        # --- Y5. THE REGRESSION: a stale branch must not fabricate a collision.
+        # v_entity_current is not branch-scoped.  repo_c's database is about to
+        # hold a branch that HAS a top-level utils.py, while repo_c's head scan
+        # does not.  An unscoped query reports a `utils` collision that does not
+        # exist in the code anyone can actually import.
+        repo_c = tmp / "repo_c"
+        head_branch = subprocess.run(
+            ["git", "-C", str(repo_c), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo_c), "checkout", "-q", "-b", "legacy"],
+                       capture_output=True)
+        (repo_c / "utils.py").write_text("def run(): pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_c), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo_c), "commit", "-q", "-m", "legacy"],
+                       capture_output=True)
+        run_ci(["scan", str(repo_c)], home)              # indexes legacy
+        subprocess.run(["git", "-C", str(repo_c), "checkout", "-q", head_branch],
+                       capture_output=True)
+        run_ci(["scan", str(repo_c)], home)              # head scan is the head branch
+
+        stale = _q1_at(repo_c / DB_REL,
+            "SELECT COUNT(*) AS n FROM source_file sf "
+            "JOIN git_branch gb ON gb.id = sf.branch_id "
+            "WHERE gb.branch_name = 'legacy' AND sf.file_path = 'utils.py'")["n"]
+        _assert("Y5: repo_c's DB really does hold the stale branch's utils.py",
+            stale == 1)
+
+        r = run_ci(["collisions", "--workspace", str(tmp), "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        mods = {c["name"]: c for c in rep["module"]}
+        _assert_eq("Y5: repo_c is NOT dragged into the `utils` collision by a "
+                   "branch nobody imports",
+            sorted(r_["repo"] for r_ in mods["utils"]["repos"]), ["repo_a", "repo_b"])
+        quals = {c["qualified_name"]: c for c in rep["qualified"]}
+        _assert_eq("Y5: nor into the qualified-name collision",
+            sorted(s["repo"] for s in quals["utils.run"]["sites"]),
+            ["repo_a", "repo_b"])
+
+        # --- Y6. An unindexed repo is REPORTED, never silently dropped -------
+        # repo_d claims `utils` too, but has no index.  Saying nothing would let
+        # an absent collision read as proof there isn't one.
+        _make_repo_with(tmp / "repo_d", "https://github.com/t/repo_d.git",
+                        {"utils.py": "def run(): pass\n"})
+        r = run_ci(["collisions", "--workspace", str(tmp), "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        skipped_d = [s for s in rep["skipped"] if "repo_d" in s]
+        _assert_eq("Y6: the unindexed repo is skipped, not queried",
+            len(skipped_d), 1)
+        _assert("Y6: ...and is named, with the remedy",
+            "scan" in skipped_d[0])
+        _assert("Y6: ...and does not appear among the queried repos",
+            "repo_d" not in rep["repos"])
+        _assert("Y6: skipping is surfaced as a warning, not buried",
+            any("repo_d" in w for w in rep["warnings"]))
+        # Its `utils` would have collided had it been indexed — so the report must
+        # not read as though the workspace had been fully examined.
+        _assert("Y6: an unindexed claimant is not counted as a collision",
+            all("repo_d" not in r_["repo"]
+                for c in rep["module"] for r_ in c["repos"]))
+
+        # --- Y7. kind filters -------------------------------------------------
+        r = run_ci(["collisions", "--workspace", str(tmp), "--kind", "module",
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert("Y7: --kind module reports module collisions", bool(rep["module"]))
+        _assert_eq("Y7: ...and does not compute qualified ones", rep["qualified"], [])
+
+        r = run_ci(["collisions", "--workspace", str(tmp), "--kind", "bogus"], home)
+        _assert("Y7: an unknown kind is refused", r.returncode != 0)
+
+    # --- Y8. A workspace too small to compare says so, and does not fail ----
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _make_repo_with(tmp / "solo_repo", "https://github.com/t/solo.git",
+                        {"a.py": "def a(): pass\n"})
+        run_ci(["scan", str(tmp / "solo_repo")], tmp / "solo_repo")
+        r = run_ci(["collisions", "--workspace", str(tmp), "--format", "json"],
+                   tmp / "solo_repo")
+        _assert("Y8: one repo is not an error", r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        _assert("Y8: ...it honestly reports there is nothing to compare",
+            "nothing to compare" in rep["summary"].get("note", ""))
+        _assert_eq("Y8: ...and claims no collisions", rep["module"], [])
+
+
+# ---------------------------------------------------------------------------
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
@@ -4147,6 +4323,7 @@ def main() -> None:
     test_registry()
     test_tracked_files_only()
     test_file_provenance()
+    test_collisions()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)
