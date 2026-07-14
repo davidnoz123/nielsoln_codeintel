@@ -280,6 +280,14 @@ Ordered by dependency.  Each step is useful on its own.
 5. **Canonical dump / import** — content-derived IDs, natural-key ordering (§4),
    fragments referenced via `vshn://` (§7).
 6. **Import observations, then delete `check_imports`** from versholn (§2).
+   "Delete" relocates the *lint*, not the *rule*: the ban on module-level third-party
+   imports is the enabling constraint and stays (see `CODEINTEL_FACTORY.md` §5).  Once
+   CodeIntel records each import's module-level-vs-function-local position, the lint
+   becomes a SQL query.  **Ordering is load-bearing — stand the new guard up before
+   taking the old one down:** first CodeIntel's enforcing query runs green in CI, *then*
+   versholn's `ast` re-walk is deleted.  Never the reverse, or nothing checks the
+   invariant in the gap and a stray module-level import silently breaks per-path
+   dependency footprints.
 
 ### Independent of the above
 
