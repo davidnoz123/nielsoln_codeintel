@@ -3133,6 +3133,8 @@ def _git_available() -> bool:
 
 def _real_git_repo(tmp: Path) -> str:
     """Create a real git repo with one commit.  Returns the commit sha."""
+    tmp.mkdir(parents=True, exist_ok=True)
+
     def g(*args):
         subprocess.run(["git", "-C", str(tmp), *args],
                        capture_output=True, text=True, check=True)
@@ -3407,6 +3409,205 @@ def test_repo_identity() -> None:
 
 
 # ---------------------------------------------------------------------------
+# V. The registry — versholn's compat.json.
+#
+# compat.json already enumerates the constellation.  CodeIntel reads it; it does not
+# invent a second registry.  Two hard rules:
+#   1. NO NETWORK I/O — fetching is versholn's job; CodeIntel reads a local file.
+#   2. A peer's index is opened READ-ONLY and must never be migrated as a side
+#      effect of merely being looked at.
+# ---------------------------------------------------------------------------
+
+
+def _hash_file(p: Path) -> str:
+    import hashlib
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _make_peer_repo(path: Path, url: str, module: str) -> str:
+    """A real git repo with an origin and one commit.  Returns its commit sha."""
+    path.mkdir(parents=True, exist_ok=True)
+    sha = _real_git_repo(path)
+    (path / f"{module}.py").write_text(f"def {module}_fn(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], capture_output=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", module],
+                   capture_output=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin", url],
+                   capture_output=True)
+    return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_registry() -> None:
+    print("\nV. Registry (versholn compat.json)")
+
+    if not _git_available():
+        _assert("V: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+
+        # A workspace laid out the way versholn expects: sibling checkouts.
+        home = tmp / "home"            # where we run from (a git repo)
+        _real_git_repo(home)
+
+        url_a = "https://github.com/test/repo_a.git"
+        url_b = "https://github.com/test/repo_b.git"
+        url_c = "https://github.com/test/repo_c.git"   # pinned but never cloned
+
+        sha_a = _make_peer_repo(tmp / "repo_a", url_a, "moda")
+        sha_b = _make_peer_repo(tmp / "repo_b", url_b, "modb")
+
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        compat = {
+            "schema": 2,
+            "promoted_at": "2026-04-14T00:00:00Z",
+            "repos": {
+                url_a: {"sha": sha_a},
+                url_b: {"sha": "0" * 40},        # pinned at a DIFFERENT commit
+                url_c: {"sha": "1" * 40, "private": True},
+            },
+            "pip": {"httpx": "==0.27.2"},
+        }
+        (compat_dir / "compat.json").write_text(json.dumps(compat), encoding="utf-8")
+
+        # Index repo_a at its pinned commit, and repo_b too (which is off-pin).
+        run_ci(["scan", str(tmp / "repo_a")], home)
+        run_ci(["scan", str(tmp / "repo_b")], home)
+
+        # --- V1. The compat record is found by the sibling convention ---------
+        r = run_ci(["registry", "--format", "json"], home)
+        _assert("V1: registry exits 0", r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        _assert_eq("V1: compat located via the sibling convention",
+            Path(rep["compat_path"]).resolve(),
+            (compat_dir / "compat.json").resolve())
+        _assert_eq("V1: schema read", rep["schema"], 2)
+        _assert_eq("V1: all pinned repos listed", len(rep["repos"]), 3)
+
+        by_name = {e["name"]: e for e in rep["repos"]}
+
+        # --- V2. In sync: cloned, indexed, at the pinned commit ---------------
+        _assert("V2: repo_a present", "repo_a" in by_name)
+        _assert_eq("V2: repo_a is in sync", by_name["repo_a"]["status"], "in sync")
+        _assert_eq("V2: repo_a indexed at the pinned sha",
+            by_name["repo_a"]["indexed_sha"], sha_a)
+
+        # --- V3. Off-pin: indexed at a commit the compat record does not pin ---
+        _assert_eq("V3: repo_b is off-pin",
+            by_name["repo_b"]["status"], "index is off-pin")
+        _assert_eq("V3: repo_b's real indexed sha is reported",
+            by_name["repo_b"]["indexed_sha"], sha_b)
+
+        # --- V4. Pinned but not cloned ----------------------------------------
+        _assert_eq("V4: repo_c is not cloned", by_name["repo_c"]["status"], "not cloned")
+        _assert("V4: private flag carried through", by_name["repo_c"]["private"] is True)
+
+        # --- V5. The URL is canonicalised, not taken raw -----------------------
+        _assert_eq("V5: repo identity is the canonical URL",
+            by_name["repo_a"]["url"], url_a)
+
+        # --- V6. READ-ONLY: looking at a peer must not migrate it --------------
+        # This is the structural guarantee.  Opening a peer with CodeIndexDb would
+        # apply migrations to someone else's database just by inspecting it.
+        peer_db = tmp / "repo_a" / DB_REL
+        before = _hash_file(peer_db)
+        run_ci(["registry"], home)
+        after = _hash_file(peer_db)
+        _assert_eq("V6: reading a peer's index does not modify it", after, before)
+
+    # ------------------------------------------------------------------
+    # V7. A dirty index is reported as not reproducible.
+    print("\nV7. Dirty peer index")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        url_a = "https://github.com/test/repo_a.git"
+        sha_a = _make_peer_repo(tmp / "repo_a", url_a, "moda")
+
+        # Modify the tree, then index it → the index cannot be reproduced from a sha.
+        (tmp / "repo_a" / "moda.py").write_text("def moda_fn(): return 1\n",
+                                                encoding="utf-8")
+        run_ci(["scan", str(tmp / "repo_a")], home)
+
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        (compat_dir / "compat.json").write_text(json.dumps({
+            "schema": 2, "repos": {url_a: {"sha": sha_a}},
+        }), encoding="utf-8")
+
+        rep = json.loads(run_ci(["registry", "--format", "json"], home).stdout)
+        e = rep["repos"][0]
+        _assert_eq("V7: a dirty index is flagged", e["status"], "index is dirty")
+        _assert("V7: the reason is given", "reproducible" in e["detail"], e["detail"])
+
+    # ------------------------------------------------------------------
+    # V8. A newer compat record WARNS but does not refuse.
+    #
+    # Deliberately softer than versholn's guard: versholn BOOTS an environment from
+    # this record, so a misread there runs code nobody promoted and must refuse.
+    # CodeIntel only REPORTS, so a misread yields a wrong report, not a wrong
+    # environment — but it must still say so.
+    print("\nV8. Compat record from a newer versholn")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        (compat_dir / "compat.json").write_text(json.dumps({
+            "schema": 99, "repos": {}, "$extends": "https://example.invalid/base.json",
+        }), encoding="utf-8")
+
+        r = run_ci(["registry", "--format", "json"], home)
+        _assert("V8: registry still runs on a newer compat record",
+            r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        warns = " ".join(rep["warnings"])
+        _assert("V8: warns that the record is from a newer versholn",
+            "newer versholn" in warns, warns)
+        _assert("V8: warns that $extends is not resolved",
+            "$extends" in warns, warns)
+
+    # ------------------------------------------------------------------
+    # V9. No compat record → a clear error that does NOT fetch anything.
+    print("\nV9. Missing compat record")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        r = run_ci(["registry"], home)
+        _assert("V9: registry fails when there is no compat record",
+            r.returncode != 0)
+        msg = r.stderr + r.stdout
+        _assert("V9: the error says CodeIntel does not fetch it",
+            "does not fetch" in msg, msg[:400])
+        _assert("V9: the error names the env var override",
+            "CODEINTEL_COMPAT" in msg, msg[:400])
+
+    # ------------------------------------------------------------------
+    # V10. An explicit --compat_path overrides the convention.
+    print("\nV10. Explicit compat path")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        elsewhere = tmp / "elsewhere.json"
+        elsewhere.write_text(json.dumps({"schema": 2, "repos": {}}), encoding="utf-8")
+
+        r = run_ci(["registry", "--compat_path", str(elsewhere), "--format", "json"],
+                   home)
+        _assert("V10: explicit compat path is used", r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        _assert_eq("V10: the explicit path won",
+            Path(rep["compat_path"]).resolve(), elsewhere.resolve())
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -3437,6 +3638,7 @@ def main() -> None:
     test_db_path_and_version_semantics()
     test_scan_provenance()
     test_repo_identity()
+    test_registry()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

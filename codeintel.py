@@ -45,6 +45,7 @@ import datetime
 import hashlib
 import inspect
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -4310,6 +4311,274 @@ def find(name: str, *, db_path: str = "") -> str:
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# The registry — versholn's compat.json
+#
+# compat.json already enumerates the constellation (repo URL -> pinned SHA).  It is
+# the registry; CodeIntel does not invent a second one.
+#
+# Two hard rules:
+#   1. NO NETWORK I/O.  Fetching the compat record is versholn's job (bootstrap()
+#      does it over HTTP).  CodeIntel runs offline and reads it as a LOCAL file.
+#   2. NEVER migrate another repo's database.  Opening a peer index with CodeIndexDb
+#      would apply migrations to it as a side effect of *looking* at it.  Peers are
+#      opened strictly read-only.
+# ---------------------------------------------------------------------------
+
+# compat.json schemas whose `repos` section this reader understands.
+COMPAT_SCHEMA_KNOWN = 2
+
+COMPAT_ENV_VAR = "CODEINTEL_COMPAT"
+COMPAT_SIBLING_REPO = "versholn_db"
+COMPAT_FILE_NAME = "compat.json"
+
+
+def _resolve_compat_path(compat_path: str = "", target: Optional[Path] = None) -> Path:
+    """
+    Locate the compat record, without touching the network.
+
+    Order:
+      1. an explicit path;
+      2. $CODEINTEL_COMPAT;
+      3. the conventional sibling checkout — <parent-of-repo-root>/versholn_db/compat.json
+         — which is versholn's own sibling-directory convention (see importx).
+    """
+    if compat_path:
+        return Path(compat_path).expanduser().resolve()
+
+    env = os.environ.get(COMPAT_ENV_VAR, "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+
+    anchor = Path.cwd() if target is None else target
+    anchor = (anchor if anchor.is_dir() else anchor.parent).resolve()
+    root = _find_git_root(anchor) or anchor
+    return root.parent / COMPAT_SIBLING_REPO / COMPAT_FILE_NAME
+
+
+def _load_compat(compat_file: Path) -> Dict[str, Any]:
+    """Read and sanity-check a compat record.  Never fetches."""
+    if not compat_file.exists():
+        raise CommandError(
+            f"no compat record found at {compat_file}.\n"
+            f"  CodeIntel does not fetch it — that is versholn's job.\n"
+            f"  Point at one with --compat_path, or set ${COMPAT_ENV_VAR}, or clone "
+            f"{COMPAT_SIBLING_REPO} beside this repo."
+        )
+    try:
+        compat = json.loads(compat_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CommandError(f"cannot read compat record {compat_file}: {exc}") from exc
+
+    if not isinstance(compat, dict):
+        raise CommandError(f"compat record is not a JSON object: {compat_file}")
+    return compat
+
+
+def _compat_warnings(compat: Dict[str, Any]) -> List[str]:
+    """
+    Warn — but do not refuse — on a compat record newer than this reader.
+
+    Deliberately softer than versholn's guard.  versholn *boots an environment* from
+    this record, so a misread there means running code nobody promoted: it must
+    refuse.  CodeIntel only *reports*, so a misread produces a wrong report, not a
+    wrong environment.  It must still say so loudly rather than quietly showing a
+    partial picture.
+    """
+    warnings: List[str] = []
+    schema = compat.get("schema")
+    if schema is None:
+        warnings.append("compat record has no 'schema' field")
+    elif isinstance(schema, int) and schema > COMPAT_SCHEMA_KNOWN:
+        warnings.append(
+            f"compat record is schema {schema}; this CodeIntel understands "
+            f"schema {COMPAT_SCHEMA_KNOWN}.  Written by a newer versholn — this "
+            f"report may be incomplete."
+        )
+    if "$extends" in compat:
+        warnings.append(
+            "compat record uses '$extends' (inheritance), which is not resolved "
+            "here.  Inherited repos are NOT shown."
+        )
+    return warnings
+
+
+def _repo_name_from_url(url: str) -> str:
+    """Repo name from a canonical remote URL: .../owner/name.git -> name."""
+    tail = url.rstrip("/").rsplit("/", 1)[-1]
+    return tail[:-4] if tail.endswith(".git") else tail
+
+
+def _read_peer_index(db_file: Path) -> Optional[Dict[str, Any]]:
+    """
+    Read the head of another repository's index, strictly READ-ONLY.
+
+    Never opens a peer with CodeIndexDb: that would apply migrations to someone
+    else's database as a side effect of merely looking at it.
+
+    Returns None when there is no index.  Returns a dict with 'error' when the index
+    exists but is too old to answer — an honest "cannot tell", never a guess.
+    """
+    if not db_file.exists():
+        return None
+
+    uri = f"file:{db_file.resolve().as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        return {"error": f"cannot open index: {exc}"}
+
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT commit_sha, tree_state, extractor_version, started_at "
+            "FROM scan_run WHERE status = 'complete' "
+            "ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    except sqlite3.Error:
+        # An index predating scan-provenance (schema < 1.6.0) cannot say which commit
+        # it indexed.  Say so; do not pretend.
+        return {"error": "index predates scan provenance — rescan to record the commit"}
+    finally:
+        conn.close()
+
+    if row is None:
+        return {"error": "index has no completed scan"}
+
+    return {
+        "commit_sha": row["commit_sha"] or "",
+        "tree_state": row["tree_state"],
+        "extractor_version": row["extractor_version"],
+        "scanned_at": row["started_at"],
+    }
+
+
+def registry(*, compat_path: str = "", format: str = "text") -> str:
+    """Show the repo constellation from versholn's compat.json, and its index state.
+
+    For every repo pinned in the compat record, reports whether it is cloned locally,
+    whether CodeIntel has indexed it, and whether that index is at the PINNED commit.
+    This is the join between the two tools: versholn owns which code, CodeIntel owns
+    what is in it, and compat.json is the key.
+
+    Reads the compat record as a local file and never fetches it.
+    """
+    if format not in ("text", "json"):
+        raise CommandError("format must be text or json")
+
+    compat_file = _resolve_compat_path(compat_path)
+    compat = _load_compat(compat_file)
+    warnings = _compat_warnings(compat)
+
+    # Peers are looked for as sibling checkouts, which is versholn's own convention.
+    search_root = (_find_git_root(Path.cwd()) or Path.cwd()).resolve().parent
+
+    repos_in = compat.get("repos") or {}
+    entries: List[Dict[str, Any]] = []
+
+    for url, meta in sorted(repos_in.items()):
+        canonical = _normalise_remote_url(url)
+        name = _repo_name_from_url(canonical or url)
+        pinned = (meta or {}).get("sha", "") if isinstance(meta, dict) else ""
+
+        local = search_root / name
+        cloned = (local / ".git").exists()
+
+        entry: Dict[str, Any] = {
+            "name": name,
+            "url": canonical or url,
+            "pinned_sha": pinned,
+            "private": bool((meta or {}).get("private")) if isinstance(meta, dict) else False,
+            "local_path": str(local) if cloned else "",
+            "cloned": cloned,
+            "indexed": False,
+            "indexed_sha": "",
+            "tree_state": "",
+            "status": "",
+            "detail": "",
+        }
+
+        if not cloned:
+            entry["status"] = "not cloned"
+            entries.append(entry)
+            continue
+
+        head = _read_peer_index(_db_path_for_root(local))
+        if head is None:
+            entry["status"] = "not indexed"
+            entries.append(entry)
+            continue
+        if "error" in head:
+            entry["status"] = "index unusable"
+            entry["detail"] = head["error"]
+            entries.append(entry)
+            continue
+
+        entry["indexed"] = True
+        entry["indexed_sha"] = head["commit_sha"]
+        entry["tree_state"] = head["tree_state"]
+
+        if not head["commit_sha"]:
+            entry["status"] = "index has no commit"
+        elif head["tree_state"] != "clean":
+            entry["status"] = "index is dirty"
+            entry["detail"] = "scanned from a modified tree; not reproducible"
+        elif pinned and head["commit_sha"] == pinned:
+            entry["status"] = "in sync"
+        elif pinned:
+            entry["status"] = "index is off-pin"
+            entry["detail"] = (
+                f"indexed {head['commit_sha'][:12]}, compat pins {pinned[:12]}"
+            )
+        else:
+            entry["status"] = "no pin"
+
+        entries.append(entry)
+
+    report = {
+        "compat_path": str(compat_file),
+        "schema": compat.get("schema"),
+        "promoted_at": compat.get("promoted_at"),
+        "warnings": warnings,
+        "repos": entries,
+        "summary": {
+            "total": len(entries),
+            "in_sync": sum(1 for e in entries if e["status"] == "in sync"),
+            "not_cloned": sum(1 for e in entries if e["status"] == "not cloned"),
+            "not_indexed": sum(1 for e in entries if e["status"] == "not indexed"),
+            "off_pin": sum(1 for e in entries if e["status"] == "index is off-pin"),
+        },
+    }
+
+    if format == "json":
+        return json.dumps(report, indent=2, default=str)
+
+    out: List[str] = [
+        f"compat   : {compat_file}",
+        f"schema   : {report['schema']}   promoted: {report['promoted_at'] or '-'}",
+        f"repos    : {len(entries)}",
+    ]
+    for w in warnings:
+        out.append(f"WARNING  : {w}")
+    out.append("")
+    out.append(f"  {'REPO':<24} {'PINNED':<10} {'INDEXED':<10} STATUS")
+    for e in entries:
+        pinned = e["pinned_sha"][:8] if e["pinned_sha"] else "-"
+        indexed = e["indexed_sha"][:8] if e["indexed_sha"] else "-"
+        line = f"  {e['name']:<24} {pinned:<10} {indexed:<10} {e['status']}"
+        out.append(line)
+        if e["detail"]:
+            out.append(f"  {'':<24} {'':<10} {'':<10}   {e['detail']}")
+
+    s = report["summary"]
+    out.append("")
+    out.append(
+        f"  {s['in_sync']} in sync, {s['off_pin']} off-pin, "
+        f"{s['not_indexed']} not indexed, {s['not_cloned']} not cloned"
+    )
+    return "\n".join(out)
+
+
 def status(*, db_path: str = "") -> str:
     """Show DB health, schema versions, and scan statistics."""
     # Deliberately NOT for_write=True.  status is the diagnostic: if it refused
@@ -5868,6 +6137,7 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "map_repo":                 map_repo,
     "validate-source":          validate_source,
     "validate_source":          validate_source,
+    "registry":                 registry,
     # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
     # problem of approving the management functions before any TextCallable is
     # approved.  The 5 management functions themselves are NOT listed here —
