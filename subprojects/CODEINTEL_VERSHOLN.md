@@ -5,6 +5,9 @@ re-litigated, and the ordered work that follows from them.
 
 Companion documents:
 - `CODEINTEL_AGENT_CONTRACT.md` — what agents may and may not trust.
+- `CODEINTEL_FACTORY.md` — *what this is all for*: the software-warehouse mission,
+  the reachability model, the behavioural hash, and the still-open design questions.
+  This document (boundary, join key, roadmap) is the *how*; that one is the *why*.
 - `versholn/VERSHOLN.md` — versholn's own documentation.
 
 ---
@@ -92,6 +95,28 @@ cache — its key would be a lie.  CodeIntel therefore records, per scan:
 - `working_tree_dirty` — whether the tree had uncommitted changes
 - `extractor_version` — the extraction behaviour that produced these facts
 
+### The database is TWO layers, and only one of them is a cache
+
+Several decisions below (S5, S6, S11, and the §4 schema-break timing) were written
+when the index was a **pure derived cache** — lose it, rescan, get it back
+byte-for-byte.  That is no longer the whole story, and `CODEINTEL_FACTORY.md` §2
+works it out in full.  The index now has two layers:
+
+| Layer | Contents | Reconstructible? |
+|---|---|---|
+| **derived cache** | everything a scan extracts: entities, locations, hashes, call/symbol observations, extracted docstrings | **yes** — rescan reproduces it bit-for-bit |
+| **system of record** | AI-generated descriptions kept deliberately *out* of source; human *corrections* to them; TextCallable approvals; human/AI **asserted call edges** | **no** — exists nowhere else, and no rescan or model run reproduces it |
+
+Wherever a decision here reasons "the DB is a derived cache, so losing it only
+costs a rescan", read that as scoped to the **first layer**.  For the second layer
+it is false: those records are irreplaceable, and the canonical dump (§4) is not
+insurance but their **only backup**.  This is single-user, so the dump carries
+approvals and curated data freely — no trust boundary to defend (`FACTORY.md` §2–3).
+
+Note this *strengthens*, not weakens, the §4 argument for taking the schema break
+now: the window in which the DB is cheap to restructure is closing precisely
+because the authoritative layer is starting to fill.
+
 ---
 
 ## 4. Distribution: reconstruct, don't rebuild
@@ -123,12 +148,17 @@ Therefore:
 1. **Ordered by natural keys** — `(repo, branch, file_path, qualified_name)` —
    never by surrogate ID.
 2. **Content-derived IDs, not autoincrement.**  An entity's ID must be a function
-   of its identity, so that identical input yields a byte-identical dump.
+   of its identity, so that identical input yields a byte-identical dump.  The
+   *function* is now decided: the **behavioural hash** (`FACTORY.md` §6.1) — a
+   Merkle hash over the normalised AST and the hashes of a function's callees — **is**
+   the content-derived ID.  Identity by behaviour, not by autoincrement.  (This is
+   why the schema break waits for the call graph: the ID depends on it.)
 
 This is a schema break.  It is taken **now** rather than later because the
-database is a derived cache with no external consumers — this is the cheapest it
-will ever be.  It touches every foreign key, so it is scheduled with the dump
-work (§7 step 4), not before.
+authoritative layer of the database (`§3`, two layers) is still nearly empty — this
+is the cheapest it will ever be, and the window is closing as generated and curated
+semantics accumulate.  It touches every foreign key, so it is scheduled with the
+dump work (§8, roadmap step 5), not before.
 
 ### Fragment granularity
 
@@ -277,8 +307,11 @@ Ordered by dependency.  Each step is useful on its own.
      queries as `_HEAD_BRANCH_CTE`; this is the same class of bug that
      `validate-source` had (§9-A) and any future cross-repo query will have it too.
 
-5. **Canonical dump / import** — content-derived IDs, natural-key ordering (§4),
-   fragments referenced via `vshn://` (§7).
+5. **Canonical dump / import** — natural-key ordering (§4), fragments referenced via
+   `vshn://` (§7).  **Now urgent, not insurance:** the authoritative layer (§3, two
+   layers) has no other backup.  See the sequencing note below — the *backup* form
+   (natural keys, surrogate IDs re-minted on import) needs nothing from the call graph
+   and can ship first; the *content-derived-ID* form (S6) rides on step 8.
 6. **Import observations, then delete `check_imports`** from versholn (§2).
    "Delete" relocates the *lint*, not the *rule*: the ban on module-level third-party
    imports is the enabling constraint and stays (see `CODEINTEL_FACTORY.md` §5).  Once
@@ -288,6 +321,47 @@ Ordered by dependency.  Each step is useful on its own.
    versholn's `ast` re-walk is deleted.  Never the reverse, or nothing checks the
    invariant in the gap and a stray module-level import silently breaks per-path
    dependency footprints.
+
+### The factory arc (steps 7+), from `CODEINTEL_FACTORY.md`
+
+The mission — a software warehouse where good buried code is findable, therefore
+reusable (`FACTORY.md` §1) — needs an arc the original roadmap did not name.  Ordered
+by dependency; detail lives in the factory doc, not duplicated here.
+
+7. **Static call graph + reachability** (`FACTORY.md` §5).  The keystone.  Enables the
+   behavioural hash (8), the true per-path dependency footprint, test selection, and
+   export (P1).  Carries the *core pattern*: **widening the reachable set is free and
+   automatic; narrowing needs a gate** (`FACTORY.md` §5).  Includes the human/AI
+   **asserted-edge** layer (authoritative data, §3) and the **run-time load audit**
+   that catches under-approximation cheaply.
+8. **Behavioural hash + the two-hash split** (`FACTORY.md` §6).  A Merkle hash over the
+   call graph; SCC-condensed for cycles; taken over a *normalised* AST.  This *is* the
+   content-derived ID (S6), so it upgrades the step-5 dump to its canonical,
+   rsync-optimal, reuse-by-hash form.  **Two hashes** — behaviour (staleness of a
+   *description*) and environment (staleness of a *test result / compat entry*).
+   Q8/Q9 in the factory doc **must be settled before the first hashing pass runs.**
+9. **Semantics schema + generation pass** (`FACTORY.md` §3).  The three text tiers
+   (extracted / generated / curated); generation provenance (model, version, source
+   `entity_hash`); a regeneration policy **structurally incapable of overwriting
+   curated text**.  Deduped by the behaviour hash from (8) — an identical body is
+   described *once*, globally, which is what makes the pass affordable at ~163 repos.
+10. **The catalogue** — cross-repo discovery search over names, signatures, extracted
+    docstrings and generated descriptions.  The mission payoff.  (A names/signatures-only
+    version could ship earlier; see the sequencing note.)
+11. **Export / tree-shaking** (P1) and **`similar`** (P5) — both far easier once the
+    call graph (7) and catalogue (10) exist.
+
+### Sequencing note — two live decisions (not yet made)
+
+* **Dump split.**  Step 5's *backup* form is urgent and call-graph-independent; its
+  *content-derived-ID* form depends on step 8.  Ship the backup form first, or wait and
+  ship the canonical form once?  Backing up the irreplaceable layer sooner argues for
+  the split.
+* **Catalogue timing.**  A catalogue over names/signatures/extracted docstrings (10)
+  can precede the generation pass (9); a catalogue over generated descriptions cannot.
+  Early-but-thin, or later-but-rich?
+
+Both interact with the factory doc's open questions (Q2–Q9), and neither is settled.
 
 ### Independent of the above
 
@@ -342,12 +416,12 @@ the cache, correctness from startup verification.
 | S3 | `compat.json` is the registry.  **No second registry.** | §5 |
 | S4 | `vshn://` + `$ref` is the fragment-reference scheme.  **No parallel scheme.** | §7 — already designed, already remote-ready |
 | S5 | Ship the **text dump**, never the binary SQLite | §4 |
-| S6 | Dump is **canonically ordered by natural keys**, with **content-derived IDs** | §4 — without this, a rescan renumbers everything and the whole dump churns |
+| S6 | Dump is **canonically ordered by natural keys**, with **content-derived IDs** — and the content-derived ID **is the behavioural hash** (`FACTORY.md` §6.1), not a separate scheme | §4 — without this, a rescan renumbers everything and the whole dump churns |
 | S7 | `EXTRACTOR_VERSION` is separate from `SCANNER_VERSION` | §3 — a docstring fix must not invalidate a global cache |
 | S8 | Only a **clean tree at a named commit** is cacheable | §3; versholn independently agrees (`VERSHOLN.md:42`) |
 | S9 | TextCallable is **inference of universal callability**, not declared entry points | §6 — the `textish` gate is the point |
 | S10 | **Discovery is not authorisation** | §6 |
-| S11 | Writes are **refused** on a from-the-future or failed-migration DB; reads (esp. `status`) always work | The DB is a derived cache, so refusal costs a rescan, not your work |
+| S11 | Writes are **refused** on a from-the-future or failed-migration DB; reads (esp. `status`) always work | Refusal protects the DB; for the **derived layer** (§3, two layers) it costs only a rescan.  For the **authoritative layer** it protects the irreplaceable — refusal, plus the dump as backup, is what stops a bad migration eating curated data |
 | S12 | `_spec_satisfied` returns True/False/**None**; on None, defer to pip | Reimplementing PEP 440 is a large source of silent wrongness |
 | S13 | versholn needs a **compat schema guard** (same bug class as S11) | §7 — `$extends` is double-booked on `schema: 2` and `bootstrap()` ignores `schema` entirely |
 | S14 | **Download and unpack; never pip-install** at runtime.  The image is a warm cache, not a source of truth | §10 — packages become the same shape as repos: materialise a pinned immutable artefact onto `sys.path` |
@@ -364,11 +438,11 @@ Recorded so they are not mistaken for open questions.
 
 | # | Idea | Why parked |
 |---|---|---|
-| P1 | **Release bundles / tree-shaking** — pull only the code a deployment needs into one file per language | Needs a call graph, import graph and dead-code analysis: the four things the agent contract forbids, and undecidable in Python (`getattr`, `importlib`, registries).  If built: over-approximate, declare don't infer, and **verify by execution** — CodeIntel may *propose* a bundle, never *certify* one.  A wrong orientation fact costs a read; a wrong bundle costs an outage. |
+| P1 | **Release bundles / tree-shaking** — pull only the code a deployment needs into one file per language | **Promoted from parked to designed.**  Its caution was exactly right and is now the formal model in `FACTORY.md` §5–6: over-approximate the reachable set (widen when unsure, never narrow), and the error direction is benign — an over-approximated export is merely *fat*, an under-approximated one is *broken in production*.  Export is a **build artifact, not a source refactor** (`FACTORY.md` §6.6, Q1): repo B is never carved up; you depend on it in development and emit its reachable closure at build time.  Still not *built*, but no longer blocked on an undecidable question — blocked on the call graph (roadmap step 7). |
 | P2 | **Three-tier lazy freshness** (repo HEAD sha → file mtime/size → entity body hash) | Designed, not built.  Key asymmetry: lazy verification is sound for **hits**, unsound for **misses** — a stale index can answer "no, that doesn't exist anywhere," which for a reuse tool is the failure mode that matters.  Report index staleness in the result. |
 | P3 | **Derive `versholn.toml` `[deps]`** from CodeIntel import observations instead of hand-declaring them | Opportunity, not conflict.  Wait for step 6 (import observations). |
 | P4 | **CodeIntel as versholn's "second consumer"**, unblocking the deferred compat-promotion pipeline | `VERSHOLN.md:487` defers promotion until a second consumer exists.  Revisit once steps 3-5 land. |
-| P5 | **Structural hash** (AST shape with identifiers stripped) for near-duplicate detection → `codeintel similar` | The reuse payoff.  The union query layer it needed now exists and is wired (step 4); `similar` is the next cross-repo query, and can reuse `_HEAD_BRANCH_CTE`. |
+| P5 | **Structural hash** (AST shape with identifiers stripped) for near-duplicate detection → `codeintel similar` | **Reframed by `FACTORY.md`:** `similar` is *dedup*, which is the consolation prize you get *after* failing to find the original — the primary problem is findability, so the **catalogue (step 10) comes first**, and near-duplicate detection is far easier once it exists.  Moved to roadmap step 11.  Can reuse `_HEAD_BRANCH_CTE`. |
 | P6 | **TextCallable risk tiers** from `symbol_observation` (does this function reach `subprocess`/`os`/`requests`?) | Needed before TextCallable scales past per-function approval.  Not before repo-qualified naming (step 4). |
 | P7 | CodeIntel hygiene: latest-`entity_location` subquery duplicated 6×; `approve`/`reject` twins; 200-line functions | Real, but pure hygiene.  Do it when touching those files anyway. |
 | P8 | `status`/`stale` re-SHA256 every tracked file | Fine at one repo, unpleasant at 163.  Subsumed by P2's mtime tier. |
