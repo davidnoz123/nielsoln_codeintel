@@ -4332,6 +4332,60 @@ COMPAT_ENV_VAR = "CODEINTEL_COMPAT"
 COMPAT_SIBLING_REPO = "versholn_db"
 COMPAT_FILE_NAME = "compat.json"
 
+WORKSPACE_ENV_VAR = "CODEINTEL_WORKSPACE"
+
+
+def _resolve_workspace_root(workspace: str = "", target: Optional[Path] = None) -> Path:
+    """
+    The directory holding the sibling repo checkouts.
+
+    Order: an explicit path; then $CODEINTEL_WORKSPACE; then the parent of the
+    enclosing repo root — versholn's own sibling-directory convention (importx
+    resolves own-repo symbols the same way).
+    """
+    if workspace:
+        return Path(workspace).expanduser().resolve()
+
+    env = os.environ.get(WORKSPACE_ENV_VAR, "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+
+    anchor = Path.cwd() if target is None else target
+    anchor = (anchor if anchor.is_dir() else anchor.parent).resolve()
+    root = _find_git_root(anchor) or anchor
+    return root.parent
+
+
+def _workspace_repos(workspace_root: Path) -> List[Path]:
+    """
+    Return the git repositories in the workspace, sorted.
+
+    Membership is deliberately narrow and explicit:
+
+      * a DIRECT child of the workspace root — no recursive crawl, so a vendored
+        or nested checkout is not mistaken for a constellation member;
+      * containing a .git/ — non-repo directories (zips, scratch folders, build
+        output) are excluded silently and by construction.
+
+    This is DISCOVERY, not authorisation.  It answers "which repos are here",
+    never "which repos may I modify".  CodeIntel opens peers read-only, so it has
+    no need of the second question — that belongs to tools that mutate repos.
+
+    Being a member of the *queryable* constellation is opt-in, and the opt-in
+    marker is the index itself: a repo is queryable once it has been scanned.  No
+    extra marker file, and no second registry.
+    """
+    if not workspace_root.is_dir():
+        return []
+    try:
+        children = list(workspace_root.iterdir())
+    except OSError:
+        return []
+    return sorted(
+        p for p in children
+        if p.is_dir() and (p / ".git").exists()
+    )
+
 
 def _resolve_compat_path(compat_path: str = "", target: Optional[Path] = None) -> Path:
     """
@@ -4453,13 +4507,63 @@ def _read_peer_index(db_file: Path) -> Optional[Dict[str, Any]]:
     }
 
 
-def registry(*, compat_path: str = "", format: str = "text") -> str:
+def _peer_status(local, pinned_sha: str, entry: Dict[str, Any]) -> None:
+    """
+    Fill in a registry entry's index state.
+
+    Precedence: cloned -> indexed -> usable -> clean -> pinned -> in sync.  Each
+    stage is a precondition for asking the next question.
+    """
+    if local is None:
+        entry["status"] = "not cloned"
+        return
+
+    head = _read_peer_index(_db_path_for_root(local))
+    if head is None:
+        entry["status"] = "not indexed"
+        return
+    if "error" in head:
+        entry["status"] = "index unusable"
+        entry["detail"] = head["error"]
+        return
+
+    entry["indexed"] = True
+    entry["indexed_sha"] = head["commit_sha"]
+    entry["tree_state"] = head["tree_state"]
+
+    if not head["commit_sha"]:
+        entry["status"] = "index has no commit"
+    elif head["tree_state"] != "clean":
+        entry["status"] = "index is dirty"
+        entry["detail"] = "scanned from a modified tree; not reproducible"
+    elif not pinned_sha:
+        entry["status"] = "not pinned"
+        entry["detail"] = "indexed, but absent from the compat record"
+    elif head["commit_sha"] == pinned_sha:
+        entry["status"] = "in sync"
+    else:
+        entry["status"] = "index is off-pin"
+        entry["detail"] = (
+            f"indexed {head['commit_sha'][:12]}, compat pins {pinned_sha[:12]}"
+        )
+
+
+def registry(
+    *, compat_path: str = "", workspace: str = "", format: str = "text"
+) -> str:
     """Show the repo constellation from versholn's compat.json, and its index state.
 
-    For every repo pinned in the compat record, reports whether it is cloned locally,
-    whether CodeIntel has indexed it, and whether that index is at the PINNED commit.
-    This is the join between the two tools: versholn owns which code, CodeIntel owns
-    what is in it, and compat.json is the key.
+    Enumerates the git repos in the workspace, identifies each by its CANONICAL
+    REMOTE URL, and joins them to the compat record — which keys repos by URL for
+    exactly this reason.  For each repo: is it cloned, is it indexed, and does that
+    index sit at the PINNED commit?
+
+    This is the join between the two tools: versholn owns WHICH code, CodeIntel owns
+    WHAT IS IN IT, and compat.json is the key.
+
+    Repos present locally but absent from the compat record are shown too, as
+    'not pinned'.  Cross-repo queries must see the whole workspace, not only what a
+    deployment happens to pin.
 
     Reads the compat record as a local file and never fetches it.
     """
@@ -4470,83 +4574,79 @@ def registry(*, compat_path: str = "", format: str = "text") -> str:
     compat = _load_compat(compat_file)
     warnings = _compat_warnings(compat)
 
-    # Peers are looked for as sibling checkouts, which is versholn's own convention.
-    search_root = (_find_git_root(Path.cwd()) or Path.cwd()).resolve().parent
+    ws_root = _resolve_workspace_root(workspace)
 
-    repos_in = compat.get("repos") or {}
+    # Identify every local repo by its REMOTE URL, never by its directory name.
+    # The previous version guessed the directory from the URL, so a repo cloned
+    # under a different name was invisible, and a local repo absent from compat was
+    # never seen at all.  The URL is the identity (VERSHOLN.md:322); a directory
+    # name is not.
+    local_by_url: Dict[str, Path] = {}
+    duplicates: List[str] = []
+    no_remote: List[str] = []
+
+    for repo_path in _workspace_repos(ws_root):
+        url = _get_remote_url(repo_path)
+        if not url:
+            no_remote.append(repo_path.name)
+            continue
+        if url in local_by_url:
+            duplicates.append(
+                f"{url} -> {local_by_url[url].name}, {repo_path.name}"
+            )
+            continue
+        local_by_url[url] = repo_path
+
+    for d in duplicates:
+        warnings.append(f"two local checkouts share one identity: {d}")
+    if no_remote:
+        warnings.append(
+            f"{len(no_remote)} local repo(s) have no remote and cannot be joined "
+            f"to compat: {', '.join(sorted(no_remote))}"
+        )
+
+    pinned_by_url: Dict[str, Dict[str, Any]] = {}
+    for url, meta in (compat.get("repos") or {}).items():
+        canonical = _normalise_remote_url(url) or url
+        pinned_by_url[canonical] = meta if isinstance(meta, dict) else {}
+
     entries: List[Dict[str, Any]] = []
-
-    for url, meta in sorted(repos_in.items()):
-        canonical = _normalise_remote_url(url)
-        name = _repo_name_from_url(canonical or url)
-        pinned = (meta or {}).get("sha", "") if isinstance(meta, dict) else ""
-
-        local = search_root / name
-        cloned = (local / ".git").exists()
+    for url in sorted(set(pinned_by_url) | set(local_by_url)):
+        meta = pinned_by_url.get(url)
+        local = local_by_url.get(url)
+        pinned_sha = (meta or {}).get("sha", "")
 
         entry: Dict[str, Any] = {
-            "name": name,
-            "url": canonical or url,
-            "pinned_sha": pinned,
-            "private": bool((meta or {}).get("private")) if isinstance(meta, dict) else False,
-            "local_path": str(local) if cloned else "",
-            "cloned": cloned,
+            "name": local.name if local else _repo_name_from_url(url),
+            "url": url,
+            "pinned": meta is not None,
+            "pinned_sha": pinned_sha,
+            "private": bool((meta or {}).get("private")),
+            "local_path": str(local) if local else "",
+            "cloned": local is not None,
             "indexed": False,
             "indexed_sha": "",
             "tree_state": "",
             "status": "",
             "detail": "",
         }
-
-        if not cloned:
-            entry["status"] = "not cloned"
-            entries.append(entry)
-            continue
-
-        head = _read_peer_index(_db_path_for_root(local))
-        if head is None:
-            entry["status"] = "not indexed"
-            entries.append(entry)
-            continue
-        if "error" in head:
-            entry["status"] = "index unusable"
-            entry["detail"] = head["error"]
-            entries.append(entry)
-            continue
-
-        entry["indexed"] = True
-        entry["indexed_sha"] = head["commit_sha"]
-        entry["tree_state"] = head["tree_state"]
-
-        if not head["commit_sha"]:
-            entry["status"] = "index has no commit"
-        elif head["tree_state"] != "clean":
-            entry["status"] = "index is dirty"
-            entry["detail"] = "scanned from a modified tree; not reproducible"
-        elif pinned and head["commit_sha"] == pinned:
-            entry["status"] = "in sync"
-        elif pinned:
-            entry["status"] = "index is off-pin"
-            entry["detail"] = (
-                f"indexed {head['commit_sha'][:12]}, compat pins {pinned[:12]}"
-            )
-        else:
-            entry["status"] = "no pin"
-
+        _peer_status(local, pinned_sha, entry)
         entries.append(entry)
 
     report = {
         "compat_path": str(compat_file),
+        "workspace": str(ws_root),
         "schema": compat.get("schema"),
         "promoted_at": compat.get("promoted_at"),
         "warnings": warnings,
         "repos": entries,
         "summary": {
-            "total": len(entries),
-            "in_sync": sum(1 for e in entries if e["status"] == "in sync"),
-            "not_cloned": sum(1 for e in entries if e["status"] == "not cloned"),
+            "total":       len(entries),
+            "in_sync":     sum(1 for e in entries if e["status"] == "in sync"),
+            "off_pin":     sum(1 for e in entries if e["status"] == "index is off-pin"),
             "not_indexed": sum(1 for e in entries if e["status"] == "not indexed"),
-            "off_pin": sum(1 for e in entries if e["status"] == "index is off-pin"),
+            "not_cloned":  sum(1 for e in entries if e["status"] == "not cloned"),
+            "not_pinned":  sum(1 for e in entries if e["status"] == "not pinned"),
         },
     }
 
@@ -4554,19 +4654,19 @@ def registry(*, compat_path: str = "", format: str = "text") -> str:
         return json.dumps(report, indent=2, default=str)
 
     out: List[str] = [
-        f"compat   : {compat_file}",
-        f"schema   : {report['schema']}   promoted: {report['promoted_at'] or '-'}",
-        f"repos    : {len(entries)}",
+        f"compat    : {compat_file}",
+        f"workspace : {ws_root}",
+        f"schema    : {report['schema']}   promoted: {report['promoted_at'] or '-'}",
+        f"repos     : {len(entries)}",
     ]
     for w in warnings:
-        out.append(f"WARNING  : {w}")
+        out.append(f"WARNING   : {w}")
     out.append("")
     out.append(f"  {'REPO':<24} {'PINNED':<10} {'INDEXED':<10} STATUS")
     for e in entries:
         pinned = e["pinned_sha"][:8] if e["pinned_sha"] else "-"
         indexed = e["indexed_sha"][:8] if e["indexed_sha"] else "-"
-        line = f"  {e['name']:<24} {pinned:<10} {indexed:<10} {e['status']}"
-        out.append(line)
+        out.append(f"  {e['name']:<24} {pinned:<10} {indexed:<10} {e['status']}")
         if e["detail"]:
             out.append(f"  {'':<24} {'':<10} {'':<10}   {e['detail']}")
 
@@ -4574,7 +4674,8 @@ def registry(*, compat_path: str = "", format: str = "text") -> str:
     out.append("")
     out.append(
         f"  {s['in_sync']} in sync, {s['off_pin']} off-pin, "
-        f"{s['not_indexed']} not indexed, {s['not_cloned']} not cloned"
+        f"{s['not_indexed']} not indexed, {s['not_cloned']} not cloned, "
+        f"{s['not_pinned']} not pinned"
     )
     return "\n".join(out)
 

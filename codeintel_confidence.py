@@ -3441,6 +3441,8 @@ def _make_peer_repo(path: Path, url: str, module: str) -> str:
 def test_registry() -> None:
     print("\nV. Registry (versholn compat.json)")
 
+    ci = _load_codeintel()
+
     if not _git_available():
         _assert("V: git binary available", False, "git not on PATH")
         return
@@ -3605,6 +3607,144 @@ def test_registry() -> None:
         rep = json.loads(r.stdout)
         _assert_eq("V10: the explicit path won",
             Path(rep["compat_path"]).resolve(), elsewhere.resolve())
+
+    # ------------------------------------------------------------------
+    # V11. Repos are joined by REMOTE URL, not by directory name.
+    #
+    # The previous implementation guessed the local directory from the compat URL
+    # (repo_name_from_url -> same-named sibling).  A repo cloned under a different
+    # directory name was therefore invisible, no matter that it was pinned.
+    print("\nV11. A repo cloned under a different directory name is still found")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        url = "https://github.com/test/canonical_name.git"
+        # ...but cloned into a directory called something else entirely.
+        sha = _make_peer_repo(tmp / "some_other_dirname", url, "modx")
+        run_ci(["scan", str(tmp / "some_other_dirname")], home)
+
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        (compat_dir / "compat.json").write_text(json.dumps({
+            "schema": 2, "repos": {url: {"sha": sha}},
+        }), encoding="utf-8")
+
+        rep = json.loads(run_ci(["registry", "--format", "json"], home).stdout)
+        by_url = {e["url"]: e for e in rep["repos"]}
+        _assert("V11: the pinned repo is present", url in by_url)
+        e = by_url[url]
+        _assert_eq("V11: found despite the mismatched directory name",
+            e["status"], "in sync")
+        _assert_eq("V11: reported under its real directory name",
+            e["name"], "some_other_dirname")
+
+    # ------------------------------------------------------------------
+    # V12. A local repo absent from compat is visible as 'not pinned'.
+    #
+    # Cross-repo queries (collisions, similar) must see the WHOLE workspace, not
+    # only what a deployment happens to pin.  Previously such a repo was never
+    # enumerated at all.
+    print("\nV12. Local repos absent from compat are still seen")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        url_pinned = "https://github.com/test/pinned.git"
+        url_loose = "https://github.com/test/loose.git"
+        sha_p = _make_peer_repo(tmp / "pinned", url_pinned, "modp")
+        _make_peer_repo(tmp / "loose", url_loose, "modl")
+        run_ci(["scan", str(tmp / "pinned")], home)
+        run_ci(["scan", str(tmp / "loose")], home)
+
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        (compat_dir / "compat.json").write_text(json.dumps({
+            "schema": 2, "repos": {url_pinned: {"sha": sha_p}},
+        }), encoding="utf-8")
+
+        rep = json.loads(run_ci(["registry", "--format", "json"], home).stdout)
+        by_name = {e["name"]: e for e in rep["repos"]}
+
+        _assert("V12: the unpinned local repo is visible", "loose" in by_name)
+        _assert_eq("V12: it is reported as not pinned",
+            by_name["loose"]["status"], "not pinned")
+        _assert("V12: and is known NOT to be pinned",
+            by_name["loose"]["pinned"] is False)
+        _assert_eq("V12: the pinned repo is still in sync",
+            by_name["pinned"]["status"], "in sync")
+        _assert_eq("V12: summary counts the unpinned repo",
+            rep["summary"]["not_pinned"], 1)
+
+    # ------------------------------------------------------------------
+    # V13. A repo with no remote cannot be joined, and says so.
+    print("\nV13. A repo with no remote")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        _real_git_repo(tmp / "orphan")        # a git repo, but no origin
+
+        compat_dir = tmp / "versholn_db"
+        compat_dir.mkdir()
+        (compat_dir / "compat.json").write_text(json.dumps({
+            "schema": 2, "repos": {},
+        }), encoding="utf-8")
+
+        rep = json.loads(run_ci(["registry", "--format", "json"], home).stdout)
+        warns = " ".join(rep["warnings"])
+        _assert("V13: a remote-less repo is reported, not silently dropped",
+            "no remote" in warns, warns)
+        _assert("V13: it is named", "orphan" in warns, warns)
+
+    # ------------------------------------------------------------------
+    # V14. _workspace_repos: direct children with .git, and nothing else.
+    print("\nV14. Workspace membership")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "a_repo").mkdir()
+        (tmp / "a_repo" / ".git").mkdir()
+        (tmp / "not_a_repo").mkdir()                       # no .git
+        (tmp / "nested" / "deep_repo").mkdir(parents=True)  # not a direct child
+        (tmp / "nested" / "deep_repo" / ".git").mkdir()
+        (tmp / "loose_file.txt").write_text("x", encoding="utf-8")
+
+        found = [p.name for p in ci._workspace_repos(tmp)]
+        _assert_eq("V14: only direct children with .git are members",
+            found, ["a_repo"])
+        _assert("V14: a nested repo is NOT a member (no recursive crawl)",
+            "deep_repo" not in found)
+        _assert("V14: a non-repo directory is not a member",
+            "not_a_repo" not in found)
+
+    # ------------------------------------------------------------------
+    # V15. --workspace overrides the sibling convention.
+    print("\nV15. Explicit workspace root")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        other_ws = tmp / "other_ws"
+        other_ws.mkdir()
+        url = "https://github.com/test/faraway.git"
+        sha = _make_peer_repo(other_ws / "faraway", url, "modf")
+        run_ci(["scan", str(other_ws / "faraway")], home)
+
+        compat = tmp / "compat.json"
+        compat.write_text(json.dumps({
+            "schema": 2, "repos": {url: {"sha": sha}},
+        }), encoding="utf-8")
+
+        rep = json.loads(run_ci(
+            ["registry", "--compat_path", str(compat),
+             "--workspace", str(other_ws), "--format", "json"], home).stdout)
+        _assert_eq("V15: the explicit workspace root was used",
+            Path(rep["workspace"]).resolve(), other_ws.resolve())
+        _assert_eq("V15: repos are found under it",
+            rep["repos"][0]["status"], "in sync")
 
 
 # ---------------------------------------------------------------------------
