@@ -238,10 +238,32 @@ protection, same backup urgency.
 ### Consequence for the roadmap
 
 Roadmap step 6 ("import observations, then delete versholn's `check_imports`") is not
-cleanup.  It is the keystone — and its stated goal is wrong: `check_imports` must
-**not** be deleted, because the ban on module-level third-party imports is precisely
-what makes per-path dependency footprints computable.  CodeIntel should *enforce* it,
-not retire it.
+mere cleanup — it removes the redundancy that makes the keystone computable.  But
+"delete `check_imports`" must not be misread, and an earlier draft of this section did
+misread it.
+
+`check_imports` is **two things** wearing one name:
+
+* **the rule** — "no module-level third-party imports."  This is the enabling constraint
+  (above, and `VERSHOLN.md` §11).  It stays.  Forever.
+* **the tool** — versholn's function that re-walks every `.py` with `ast` to *find*
+  violations of the rule.  A lint.  This is the "weed" (`VERSHOLN.md:56`) step 6
+  removes.
+
+The roadmap deletes the **tool**, not the **rule**.  It is a *relocation of enforcement*,
+not an abolition of it.  CodeIntel already parses every file and records imports; it
+needs only to record each import's **module-level-vs-function-local position**, and then
+the lint *becomes a SQL query* (`WHERE import_is_module_level AND module_is_third_party`)
+over data it already collects.  versholn's separate `ast` re-walk is then pure
+duplication, and "CodeIntel absorbs, versholn sheds" (`VERSHOLN.md:44`) deletes it.
+
+**The one real risk is an enforcement gap during the handoff.**  If versholn's lint is
+deleted before CodeIntel's query exists and runs in CI, nothing checks the invariant in
+between, and a stray module-level import can creep in and silently break the per-path
+dependency model.  So the ordering is load-bearing:
+
+> **First** CodeIntel records module-level position and the enforcing query runs green in
+> CI; **then** versholn's copy is deleted.  Never the reverse.
 
 ## 6. The behavioural hash — why the static call graph is load-bearing
 
