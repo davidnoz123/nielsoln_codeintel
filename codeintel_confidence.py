@@ -3268,6 +3268,145 @@ def test_scan_provenance() -> None:
 
 
 # ---------------------------------------------------------------------------
+# U. Repo identity — the git remote URL.
+#
+# versholn's compat.json keys repos by REMOTE URL, deliberately: URLs are globally
+# unambiguous where short names are not (VERSHOLN.md:322).  CodeIntel previously
+# identified a repo by its DIRECTORY NAME plus a local path — neither of which is
+# stable across machines, and neither of which can be joined to anything.
+#
+# Without this, the provenance work of section T reaches only halfway: you know the
+# commit, but not which repo it belongs to in any global sense.
+# ---------------------------------------------------------------------------
+
+
+def test_repo_identity() -> None:
+    print("\nU. Repo identity (canonical git remote URL)")
+
+    ci = _load_codeintel()
+
+    # ------------------------------------------------------------------
+    # U1. URL normalisation — two spellings of one repo must not become two repos.
+    print("\nU1. Remote URL normalisation")
+    cases = [
+        # (raw remote, expected canonical)
+        ("https://github.com/davidnoz123/versholn.git",
+         "https://github.com/davidnoz123/versholn.git"),
+        # No .git suffix
+        ("https://github.com/davidnoz123/versholn",
+         "https://github.com/davidnoz123/versholn.git"),
+        # scp-style ssh
+        ("git@github.com:davidnoz123/versholn.git",
+         "https://github.com/davidnoz123/versholn.git"),
+        # ssh:// URL
+        ("ssh://git@github.com/davidnoz123/versholn.git",
+         "https://github.com/davidnoz123/versholn.git"),
+        # trailing slash, mixed-case host
+        ("https://GitHub.com/davidnoz123/versholn/",
+         "https://github.com/davidnoz123/versholn.git"),
+    ]
+    for raw, want in cases:
+        _assert_eq(f"U1: {raw} normalises", ci._normalise_remote_url(raw), want)
+
+    _assert_eq("U1: empty remote yields empty identity",
+        ci._normalise_remote_url(""), "")
+
+    # ------------------------------------------------------------------
+    # U2. SECURITY — an embedded credential must never reach the index.
+    #
+    # versholn injects a PAT into clone URLs (versholn._inject_pat), so a cloned
+    # repo's origin can carry a token.  The index is a shared, copied, published
+    # artefact; a token written into it leaks.
+    print("\nU2. Credentials are stripped from the identity")
+    secret = "ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    for raw in (
+        f"https://x-access-token:{secret}@github.com/davidnoz123/versholn.git",
+        f"https://{secret}@github.com/davidnoz123/versholn.git",
+        f"https://user:{secret}@github.com/davidnoz123/versholn",
+    ):
+        got = ci._normalise_remote_url(raw)
+        _assert_eq("U2: credentialled URL normalises to the clean identity",
+            got, "https://github.com/davidnoz123/versholn.git")
+        _assert(f"U2: the token does NOT survive normalisation",
+            secret not in got, f"LEAKED: {got}")
+
+    # ------------------------------------------------------------------
+    # U3. A scanned repo records its remote URL.
+    print("\nU3. Remote URL is recorded on scan")
+    if not _git_available():
+        _assert("U3: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        subprocess.run(
+            ["git", "-C", str(tmp), "remote", "add", "origin",
+             "git@github.com:davidnoz123/example_repo.git"],
+            capture_output=True, check=True,
+        )
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("U3: scan exits 0", r.returncode == 0, r.stderr.strip())
+
+        row = _q1_at(tmp / DB_REL,
+            "SELECT repo_slug, root_path, remote_url FROM git_repo LIMIT 1")
+        _assert("U3: git_repo row exists", row is not None)
+        _assert_eq("U3: the ssh remote is stored canonically",
+            row["remote_url"], "https://github.com/davidnoz123/example_repo.git")
+
+        # The identity must NOT be the directory name — that was the bug.
+        _assert("U3: identity is not the directory name",
+            row["remote_url"] != row["repo_slug"])
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("U3: status shows the repo identity",
+            "https://github.com/davidnoz123/example_repo.git" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # U4. A repo with no remote is honestly reported as unjoinable.
+    print("\nU4. No remote")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)   # no origin added
+
+        run_ci(["scan", str(tmp)], tmp)
+        row = _q1_at(tmp / DB_REL, "SELECT remote_url FROM git_repo LIMIT 1")
+        _assert("U4: git_repo row exists", row is not None)
+        _assert_eq("U4: no remote yields an empty identity", row["remote_url"], "")
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("U4: status says the repo is not joinable to compat.json",
+            "not joinable" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # U5. The identity survives a re-scan, and tracks a changed origin.
+    print("\nU5. Identity is kept current")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        subprocess.run(
+            ["git", "-C", str(tmp), "remote", "add", "origin",
+             "https://github.com/davidnoz123/old_name.git"],
+            capture_output=True, check=True,
+        )
+        run_ci(["scan", str(tmp)], tmp)
+
+        subprocess.run(
+            ["git", "-C", str(tmp), "remote", "set-url", "origin",
+             "https://github.com/davidnoz123/new_name.git"],
+            capture_output=True, check=True,
+        )
+        run_ci(["scan", str(tmp)], tmp)
+
+        rows = _qall_at(tmp / DB_REL, "SELECT remote_url FROM git_repo")
+        _assert_eq("U5: a renamed remote does not create a second repo row",
+            len(rows), 1)
+        _assert_eq("U5: the identity follows the new origin",
+            rows[0]["remote_url"], "https://github.com/davidnoz123/new_name.git")
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -3297,6 +3436,7 @@ def main() -> None:
     test_text_callable_self_hosting()
     test_db_path_and_version_semantics()
     test_scan_provenance()
+    test_repo_identity()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

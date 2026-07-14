@@ -12,3 +12,4 @@ key	version	sequence	operation	object_name	payload	notes
 20260714_001_scan_run_commit_sha	1.6.0	110	add_column	scan_run	commit_sha TEXT NOT NULL DEFAULT ''	Commit the scan indexed. Join key to compat.json; '' when not a git repo.
 20260714_002_scan_run_tree_state	1.6.0	120	add_column	scan_run	tree_state TEXT NOT NULL DEFAULT 'unknown'	clean/dirty/unknown. Only a clean scan is reproducible from commit_sha, so only clean scans are cacheable.
 20260714_003_scan_run_extractor_version	1.6.0	130	add_column	scan_run	extractor_version TEXT NOT NULL DEFAULT ''	Extraction behaviour version; the other half of the cache key.
+20260714_004_git_repo_remote_url	1.7.0	140	add_column	git_repo	remote_url TEXT NOT NULL DEFAULT ''	Canonical git remote URL: the global repo identity, and the join key to versholn's compat.json (which keys repos by URL).

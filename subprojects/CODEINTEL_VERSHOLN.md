@@ -199,21 +199,66 @@ it.  It must never be the thing that says an agent *may* call it.
 
 ---
 
-## 7. Roadmap
+## 7. What versholn already decided — read this before designing anything
+
+`VERSHOLN.md` contains substantial prior design for how this data evolves.  Several
+things CodeIntel was about to invent **already exist there**.  Do not build a second
+one of any of these.
+
+| Prior art | Where | Consequence for CodeIntel |
+|---|---|---|
+| **Repos are keyed by git remote URL**, never by short name — "URLs are globally unambiguous"; short names create dual-representation collisions | `VERSHOLN.md:322` | **CodeIntel cannot currently join to `compat.json` at all.**  It identifies a repo by `repo_slug = git_root.name` (a *directory name*) plus a local path.  Neither is a stable global identity.  See §9-A. |
+| **`vshn://` + `$ref` indirection** — any value may be replaced by `{"$ref": "vshn://chunks/…"}`, explicitly designed local-first and remote-ready ("a future resolver can fetch from S3, git LFS — zero schema change") | `VERSHOLN.md:125-165` | This **is** the fragment-reference scheme §4 needs.  CodeIntel dump fragments resolve through `vshn://`.  Do not invent a parallel scheme. |
+| **"Dirty repos excluded"** from compat promotion | `VERSHOLN.md:42` | Identical to the `tree_state == 'clean'` cacheability rule already implemented in §3, arrived at independently.  The two tools already agree on the invariant. |
+| **`versholn.toml`** per-repo manifest: describes graph *shape*; compat provides *versions* | `VERSHOLN.md:603-662` | Its `[deps]` are hand-declared.  CodeIntel records imports, so it could **derive** them.  Opportunity, not conflict — parked (§9-P3). |
+| **Compat promotion pipeline** (runs → promotion → compat), deferred "until a second consumer exists" | `VERSHOLN.md:40-44, 480-487` | CodeIntel is plausibly that second consumer.  Parked (§9-P4). |
+
+### Live landmine in versholn's compat handling
+
+`compat.json` **schema 2 is double-booked, and `bootstrap()` never checks the
+schema field at all.**
+
+- `VERSHOLN.md:333-369` reserves `schema: 2` for **two** features: `$extends` and
+  `pip`, and states "Neither … is implemented yet."
+- Reality: **`pip` shipped.**  The live `versholn_db/compat.json` is `"schema": 2`
+  with a `pip` section, and `_pip_install_from_compat` implements it.  The doc is
+  stale.
+- **`$extends` did not ship**, and shares the same slot.  A compat record using
+  `$extends` therefore declares `schema: 2`, is consumed happily, and **silently
+  inherits nothing**.  No error.
+- `bootstrap()` reads `repos` and `pip` and **ignores `schema` entirely**, so a
+  `schema: 3` record written by a newer versholn is silently consumed by an older
+  one.
+
+This is the **same bug class as CodeIntel's from-the-future database** — a newer
+artefact consumed by an older reader with no guard, failing open instead of loud —
+which CodeIntel now refuses (§ Agent Contract 9b).  versholn needs the same guard.
+
+Also unresolved: `VERSHOLN.md:367` says `pip` must be installed at **image build
+time** ("avoids heavy pip installs during Cloud Build on every deploy"), but
+`_pip_install_from_compat` is called from `bootstrap()` — i.e. at **container
+startup**, precisely what the doc says to avoid.  See §9-B.
+
+---
+
+## 8. Roadmap
 
 Ordered by dependency.  Each step is useful on its own.
 
-1. **Record scan provenance** — `commit_sha`, `working_tree_dirty`,
-   `extractor_version` on `scan_run`.  Small, and everything below depends on it:
-   without the SHA there is no join to `compat.json` and no cache key.
-2. **Read `compat.json` as the repo registry** (§5).
-3. **`codeintel collisions`** — the first real cross-repo query: qualified names
+1. ~~**Record scan provenance**~~ — DONE.  `commit_sha`, `tree_state`,
+   `extractor_version` on `scan_run`.
+2. ~~**Repo identity = git remote URL**~~ — DONE.  `git_repo.remote_url`, normalised
+   (ssh/scp/https spellings converge) and **credential-stripped** — versholn injects
+   a PAT into clone URLs, and the index is a shared, published artefact.
+3. **Read `compat.json` as the repo registry** (§5).  The join key now exists.
+4. **`codeintel collisions`** — the first real cross-repo query: qualified names
    and top-level module names appearing in more than one repo.  Directly serves
    versholn, whose flat `sys.path` (`_prepend_path` per repo) means two repos with
    a top-level `utils.py` **silently shadow each other**.  Also a prerequisite for
    repo-qualified TextCallable naming (§6).
-4. **Canonical dump / import** — content-derived IDs, natural-key ordering (§4).
-5. **Import observations, then delete `check_imports`** from versholn (§2).
+5. **Canonical dump / import** — content-derived IDs, natural-key ordering (§4),
+   fragments referenced via `vshn://` (§7).
+6. **Import observations, then delete `check_imports`** from versholn (§2).
 
 ### Independent of the above
 
@@ -232,7 +277,285 @@ Ordered by dependency.  Each step is useful on its own.
 
 ---
 
-## 8. Standing principles
+## 9. Decision register
+
+The point of this section is that an idea appears here **once**, with a status, so
+it stops competing for attention.  Nothing is "rotten" — but several things were
+raised in discussion and never written down, which is what made them feel like
+noise.
+
+### Open — needs a human decision
+
+These are the only genuine forks.  Everything else below is already settled or
+deliberately parked.
+
+**9-A. ~~Repo identity: adopt the git remote URL.~~ — RESOLVED, implemented.**
+`git_repo.remote_url` is now the global identity.  Spellings converge
+(`git@host:o/r.git`, `ssh://…`, no-`.git`, trailing slash, mixed-case host all
+normalise to one canonical URL), and **embedded credentials are stripped** —
+versholn injects a PAT into clone URLs, and the index is a shared, copied,
+published artefact into which a token must never be written.  `repo_slug` and
+`root_path` remain, for local convenience only.
+
+**9-B. ~~Build time or container startup?~~ — WITHDRAWN.  A false choice.**
+Superseded by §10.  The answer is neither: **download and unpack, never pip-install.**
+The image becomes a *warm cache*, so "build-time install" degrades to "warm the
+cache" and "runtime install" degrades to "handle a cache miss" — two branches of one
+lookup, not competing strategies.  Determinism comes from the lockfile, speed from
+the cache, correctness from startup verification.
+
+### Settled — do not re-litigate
+
+| # | Decision | Rationale |
+|---|---|---|
+| S1 | Boundary between the tools is **phase, not concern** | §2.  Cutting by concern makes CodeIntel a bootstrap dependency, and then nothing can boot. |
+| S2 | CodeIntel absorbs; versholn sheds.  The weed is **deleted**, not kept in sync | §2 |
+| S3 | `compat.json` is the registry.  **No second registry.** | §5 |
+| S4 | `vshn://` + `$ref` is the fragment-reference scheme.  **No parallel scheme.** | §7 — already designed, already remote-ready |
+| S5 | Ship the **text dump**, never the binary SQLite | §4 |
+| S6 | Dump is **canonically ordered by natural keys**, with **content-derived IDs** | §4 — without this, a rescan renumbers everything and the whole dump churns |
+| S7 | `EXTRACTOR_VERSION` is separate from `SCANNER_VERSION` | §3 — a docstring fix must not invalidate a global cache |
+| S8 | Only a **clean tree at a named commit** is cacheable | §3; versholn independently agrees (`VERSHOLN.md:42`) |
+| S9 | TextCallable is **inference of universal callability**, not declared entry points | §6 — the `textish` gate is the point |
+| S10 | **Discovery is not authorisation** | §6 |
+| S11 | Writes are **refused** on a from-the-future or failed-migration DB; reads (esp. `status`) always work | The DB is a derived cache, so refusal costs a rescan, not your work |
+| S12 | `_spec_satisfied` returns True/False/**None**; on None, defer to pip | Reimplementing PEP 440 is a large source of silent wrongness |
+| S13 | versholn needs a **compat schema guard** (same bug class as S11) | §7 — `$extends` is double-booked on `schema: 2` and `bootstrap()` ignores `schema` entirely |
+| S14 | **Download and unpack; never pip-install** at runtime.  The image is a warm cache, not a source of truth | §10 — packages become the same shape as repos: materialise a pinned immutable artefact onto `sys.path` |
+| S15 | Materialisation mode is **derived from the wheel tag**, not chosen.  Overrides are exceptions and must carry a `reason` | §10 — the mode is a property of the package, not a preference.  Hand-maintained per-package knobs rot. |
+| S16 | **compat is a promotion record**: exact `==` pins, **transitively complete**, **hashed**, **per-platform** | §10 — pinning only direct deps does not make "this exact set was tested" true |
+| S17 | **Resolution happens at promotion time; runtime only materialises** | §10 — matches versholn's existing model (promoted from completed runs, dirty repos excluded) |
+| S18 | "Modify" in the API means **stage a change + re-exec**, never mutate a running interpreter | §10 — a loaded module's version cannot be safely swapped in-process; Python has no safe unload |
+| S19 | The **dependency recipe** is a sound over-approximation from static imports; computed/non-literal specs are **flagged**, never guessed | §10 — safe because the error direction is benign: over-include wastes disk, under-include raises ImportError |
+| S20 | `install_and_import` is a **chokepoint**: verify the spec on **every** call, cache hit or not | §11 — a cache hit means "do not re-import", not "do not re-check".  Today it silently resolves cross-repo clashes as first-caller-wins. |
+
+### Parked — deliberately not now
+
+Recorded so they are not mistaken for open questions.
+
+| # | Idea | Why parked |
+|---|---|---|
+| P1 | **Release bundles / tree-shaking** — pull only the code a deployment needs into one file per language | Needs a call graph, import graph and dead-code analysis: the four things the agent contract forbids, and undecidable in Python (`getattr`, `importlib`, registries).  If built: over-approximate, declare don't infer, and **verify by execution** — CodeIntel may *propose* a bundle, never *certify* one.  A wrong orientation fact costs a read; a wrong bundle costs an outage. |
+| P2 | **Three-tier lazy freshness** (repo HEAD sha → file mtime/size → entity body hash) | Designed, not built.  Key asymmetry: lazy verification is sound for **hits**, unsound for **misses** — a stale index can answer "no, that doesn't exist anywhere," which for a reuse tool is the failure mode that matters.  Report index staleness in the result. |
+| P3 | **Derive `versholn.toml` `[deps]`** from CodeIntel import observations instead of hand-declaring them | Opportunity, not conflict.  Wait for step 6 (import observations). |
+| P4 | **CodeIntel as versholn's "second consumer"**, unblocking the deferred compat-promotion pipeline | `VERSHOLN.md:487` defers promotion until a second consumer exists.  Revisit once steps 3-5 land. |
+| P5 | **Structural hash** (AST shape with identifiers stripped) for near-duplicate detection → `codeintel similar` | The reuse payoff, but it needs the union query layer first (step 4). |
+| P6 | **TextCallable risk tiers** from `symbol_observation` (does this function reach `subprocess`/`os`/`requests`?) | Needed before TextCallable scales past per-function approval.  Not before repo-qualified naming (step 4). |
+| P7 | CodeIntel hygiene: latest-`entity_location` subquery duplicated 6×; `approve`/`reject` twins; 200-line functions | Real, but pure hygiene.  Do it when touching those files anyway. |
+| P8 | `status`/`stale` re-SHA256 every tracked file | Fine at one repo, unpleasant at 163.  Subsumed by P2's mtime tier. |
+
+### Withdrawn — previously advised, now known wrong
+
+| Claim | Correction |
+|---|---|
+| "`CodeIntelDbUnionConnection` and the TextCallable registry are ~600 lines of dead code — cut them" | **Wrong.**  The union connection is the keystone of the polyrepo thesis; TextCallable is the product.  They were unwired, not dead. |
+| "Replace TextCallable with explicit entry-point extraction (argparse/MCP decorators)" | **Wrong** — that is the boring version.  Inferring universal callability from the signature is the better idea. |
+| "Measure the tokens `orient` saves versus reading the file" | Wrong yardstick.  It measures the case where the index is least valuable.  At 163 repos the query is not *expensive* to answer by reading — it is **impossible**.  Measure reach and latency. |
+| "Invocation must be out-of-process per repo (dependency conflict)" | Withdrawn.  versholn's ban on module-level third-party imports (`check_imports`) makes module import cheap and side-effect-free, and one pinned version set removes the conflict by fiat.  In-process invocation is viable.  Out-of-process remains the **escape hatch** for the one repo that cannot conform. |
+
+---
+
+## 10. Package materialisation
+
+Supersedes the build-time-vs-runtime question (§9-B), which was a false choice.
+
+### Download; do not install
+
+`pip install` conflates five things.  At runtime you want exactly one of them:
+
+| Step | Wanted at runtime? |
+|---|---|
+| dependency **resolution** | No — resolve once, at promotion time |
+| network **fetch** | Only on a cache miss |
+| **unpack** | **Yes — this is the whole job** |
+| script/entry-point generation | No (TextCallable replaces console scripts) |
+| `setup.py` execution | No — arbitrary code, at startup, in production |
+
+So the runtime operation is: **fetch an immutable artefact, unpack it, put it on
+`sys.path`.**  No resolver, no pip, no side effects.
+
+That is **exactly what versholn already does for repos** (clone at SHA → prepend
+`sys.path`).  Packages and repos therefore become the same shape: materialise a
+pinned, immutable artefact onto the path.  One model, one mechanism, and it
+inherits the same laziness — a package can be materialised only when a code path
+actually needs it.
+
+### The image is a warm cache, not a source of truth
+
+- The image ships an **unpacked wheelhouse** — a cache, not an installation.
+- Startup materialises what the recipe calls for:
+  - cache **hit** → add to `sys.path`.  Near-zero cost, no network.
+  - cache **miss** → download the wheel, unpack it.  The existing "graceful
+    fallback", now the *same* code path rather than a special case.
+- The lockfile is authoritative in both cases.  The image can never disagree with
+  the compat record, because the image makes no claims — it is prewarmed storage.
+
+Determinism comes from the **lockfile**; speed comes from the **cache**;
+correctness comes from **verification at startup** (`_spec_satisfied` /
+`_installed_version`, already implemented).
+
+### Per-package mode: derive it, do not choose it
+
+The materialisation mode is a **property of the package**, not a preference — and
+the wheel filename already states it:
+
+| Wheel tag | Mode | Why |
+|---|---|---|
+| `py3-none-any` (pure Python) | **materialise** — unzip + `sys.path` | A wheel is a zip; `zipimport` can even load it directly. |
+| `cp311-…-manylinux…` (binary) | **materialise to a directory** | Extension modules (`.so`/`.pyd`) need a real file on disk; the dynamic linker cannot load them from a zip. |
+| post-install steps / native libs (**pywin32**) | **install** + re-exec | Genuinely needs pip, and cannot be imported by the process that installed it. |
+
+**Default = derived from the wheel tag.  Override only for exceptions, and every
+override carries a `reason`.**
+
+Per-package knobs are how config files rot: 163 repos × N packages × modes,
+hand-maintained, is a swamp within six months.  Derive the 95 %; make the API
+report every override *and its reason*, so drift stays visible.
+
+```json
+"pip": {
+  "httpx":   { "version": "==0.27.2" },
+  "pywin32": { "version": "==306", "mode": "install",
+               "reason": "post-install step; not importable in the installing process" }
+}
+```
+
+`importlib.metadata` still works without pip, **provided** the wheel is unpacked
+*including* its `<pkg>-<ver>.dist-info/` directory onto `sys.path` — the metadata
+finder scans `sys.path` entries for `.dist-info`.  So the existing version
+verification keeps functioning unchanged.
+
+### "Exact set tested" — what the promotion record must actually contain
+
+compat is a **promotion record**: *this exact set was tested*.  Pinning only direct
+dependencies does not make that claim true — `httpx==0.27.2` still lets `httpcore`,
+`anyio`, `h11` and `certifi` float.  To be honest, the pip section must be:
+
+1. **Transitively complete** — the full resolved closure, not only what was named.
+2. **Hashed** — `sha256` per wheel, so a mutated or yanked artefact is caught
+   rather than silently swapped.
+3. **Per-platform** — a wheel is valid for one (Python version, platform, ABI)
+   triple.  Prod-on-Linux and dev-on-Windows need two locks.  **Dropping pip means
+   inheriting this problem; pip currently hides it.**
+
+Therefore the pip section is **generated by a resolve step at promotion time**, not
+hand-written — which is exactly versholn's existing model: promoted from completed
+runs, dirty repos excluded (`VERSHOLN.md:40-44`).  **Resolution is a promotion-time
+activity; runtime only materialises.**
+
+### The recipe: only what will actually run
+
+The set of packages to materialise can be computed from CodeIntel's import
+observations rather than being the union of every repo's dependencies.
+
+This is dependency tree-shaking, and — unlike *source* tree-shaking (§9-P1) — it is
+**safe, because the error direction is benign**: over-include a wheel and you waste
+disk; under-include one and you get an `ImportError`.  You cannot get silently
+wrong *behaviour*.
+
+Rules:
+
+- **Sound over-approximation.**  Every third-party import in every module of the
+  repos in the graph.  **No reachability analysis** — undecidable, and forbidden by
+  the agent contract.
+- **Flag the undecidable.**  `install_and_import(name_from_config)` — a computed,
+  non-literal spec — means the closure *cannot* be guaranteed.  Say so explicitly.
+  A recipe that looks complete but isn't is the failure mode to avoid.
+- Versholn's laziness sharpens this: because imports live *inside* functions, a
+  missing dependency does not fail at startup — it fails at 03:00 when that function
+  first runs.  Enumerate statically and materialise up front.
+
+### The API
+
+Plain functions with string/dict signatures — i.e. **textish**, so they become CLI
+commands *and* MCP tools for free once TextCallable works (§6).  No API framework is
+needed; the API is a by-product.
+
+**Query** (live, cheap, always safe): what is materialised, from where (cache hit /
+download / preinstalled), who requested what, what clashed, which overrides are in
+effect and why.
+
+**Modify — with a hard limit.**  *You cannot swap a loaded module's version in a
+running interpreter.*  References are held, C extensions are already linked, and
+Python has no safe unload.  So "modify" can only ever mean **stage a change to the
+plan, then re-exec** (`os.execv(sys.executable, [sys.executable, *sys.argv])`).
+
+That is not a workaround — it is the same mechanism that lets a container change its
+git SHA and restart to pick up new code, and it is what makes pywin32-class packages
+(which cannot be imported by the process that installed them) a *supported operation*
+rather than an apology.
+
+Sharp edges for re-exec: PID 1 and signal handling; draining in-flight requests;
+scale-to-zero means the next cold start redoes materialisation anyway.
+
+---
+
+## 11. The chokepoint
+
+`check_imports` **statically forbids module-level third-party imports**.  Therefore
+*every* third-party import in the constellation is funnelled through
+`install_and_import`.  That is a designed-in property, and it makes that one function
+the most valuable unexploited surface in versholn.
+
+At that single point, at runtime, you can see:
+
+- **who is asking** — walk the stack to the first frame outside versholn, map its
+  file to a repo.  Requesting repo → module → function.
+- **what they require** — the `package_spec` string.  This is the **ground truth** of
+  what a repo needs.  `compat.json` is not the requirement; it is the *resolution*.
+  The requirements live in the call sites.
+- **which mode we are in** — `_bootstrap_state` is populated only by `bootstrap()`,
+  so a container can take a wholly different path (verify, materialise, record,
+  refuse) from local dev (install on demand).  The signal already exists.
+- **clashes, with attribution** — repo A requires `httpx>=0.25`, repo B requires
+  `httpx<0.24`.  Not a mystery to debug: an event to report, with both call sites
+  named.
+
+That last point is what makes the **one-global-version-set** assumption *verifiable*
+rather than merely assumed.  That assumption is what allows in-process TextCallable
+invocation across many repos (§6); the chokepoint is what tells you when it breaks,
+and who broke it.
+
+### Live bug: the cache hides exactly the clash it should catch
+
+```python
+cache_key = f"__pip__{import_name}"        # spec is NOT part of the key
+if cache_key in _importx_cache:
+    return _importx_cache[cache_key]       # ...and is never re-checked
+```
+
+Repo A calls `install_and_import("httpx>=0.25")`.  Repo B later calls
+`install_and_import("httpx<0.24")` — hits the cache, and is **silently handed A's
+module**.  An incompatible requirement between two repos resolves to "first caller
+wins", in silence.
+
+**A cache hit means "do not re-import".  It must not mean "do not re-check".**
+Verify the incoming spec against the already-loaded version on every call.
+
+### Static and dynamic: a division of labour
+
+| | Sees | Blind to |
+|---|---|---|
+| **CodeIntel** (static) | every `install_and_import` call site and literal spec, across all repos, without executing anything — clashes computable constellation-wide | computed/non-literal specs; cannot know what actually runs |
+| **versholn** (runtime, chokepoint) | the calls that really happened, with real stacks | only paths that were exercised |
+
+Diffing them is informative in both directions:
+
+- **static ∖ runtime** — declared but never requested: dead dependencies, or
+  untested code paths.
+- **runtime ∖ static** — requested but not statically visible: a computed spec.
+  The chokepoint *catches* precisely what the static analysis admits it cannot see.
+
+**CodeIntel says what is declared; versholn says what is real; neither pretends to be
+the other.**
+
+Requests are worth **recording**, not merely checking — `runs.jsonl` and receipts
+already exist.  An observed, repo-attributed dependency-request log is exactly the
+evidence base the deferred compat-promotion pipeline needs (`VERSHOLN.md:487`).
+
+---
+
+## 12. Standing principles
 
 - **Trust is the product.**  The moment CodeIntel asserts something an agent can
   disprove by reading the source, the agent stops trusting *all* of it.  Every

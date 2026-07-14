@@ -59,7 +59,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 # This program's version.
-SCANNER_VERSION = "codeintel 1.6.0"
+SCANNER_VERSION = "codeintel 1.7.0"
 
 # The version of the *extraction behaviour* — bumped ONLY when the facts the
 # extractors produce change (the AST walk, the SQL state machine, hashing).
@@ -611,6 +611,74 @@ def _get_git_provenance(root: Path) -> Tuple[str, str]:
             changes.append(line)
 
     return sha, ("dirty" if changes else "clean")
+
+
+def _normalise_remote_url(url: str) -> str:
+    """
+    Canonicalise a git remote URL so it can be used as a global repo identity.
+
+    This is the key that joins CodeIntel to versholn's compat.json, which keys repos
+    by remote URL precisely because URLs are globally unambiguous where short names
+    are not (VERSHOLN.md:322).  Two spellings of the same repo must therefore
+    normalise to the same string, or the join silently misses.
+
+    Rules:
+      git@host:owner/repo.git      -> https://host/owner/repo.git
+      ssh://git@host/owner/repo    -> https://host/owner/repo.git
+      https://host/owner/repo      -> https://host/owner/repo.git
+      trailing slashes removed, host lowercased, '.git' suffix enforced.
+
+    SECURITY: embedded credentials are stripped.  versholn injects a PAT into clone
+    URLs (versholn._inject_pat), so a cloned repo's origin can read
+    https://x-access-token:<PAT>@github.com/...  A token must never be written to the
+    index, which is a shared, copied, published artefact.
+    """
+    u = (url or "").strip()
+    if not u:
+        return ""
+
+    # scp-style: git@host:owner/repo.git
+    m = re.match(r"^[\w.+-]+@([^:/]+):(.+)$", u)
+    if m:
+        u = f"https://{m.group(1)}/{m.group(2)}"
+
+    m = re.match(r"^(?:ssh|git|https?)://(.*)$", u)
+    if m:
+        rest = m.group(1)
+    else:
+        rest = u
+
+    # Strip credentials:  user:token@host/...  ->  host/...
+    rest = re.sub(r"^[^/@]*@", "", rest)
+
+    if "/" in rest:
+        host, _, path = rest.partition("/")
+    else:
+        host, path = rest, ""
+
+    host = host.lower().rstrip(":")
+    path = path.strip("/")
+    if not path:
+        return ""
+
+    if not path.endswith(".git"):
+        path = f"{path}.git"
+
+    return f"https://{host}/{path}"
+
+
+def _get_remote_url(root: Path) -> str:
+    """Canonical remote URL of the repo at `root`, or '' if it has no origin."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "remote", "get-url", "origin"],
+            capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if out.returncode != 0:
+        return ""
+    return _normalise_remote_url(out.stdout.strip())
 
 
 def _get_repo_info(scan_path: Path) -> Tuple[str, str, str]:
@@ -1685,12 +1753,31 @@ class CodeIndexDb:
     # ------------------------------------------------------------------
     # Repo / branch
 
-    def get_or_create_repo(self, repo_slug: str, root_path: str) -> int:
+    def get_or_create_repo(
+        self, repo_slug: str, root_path: str, remote_url: str = ""
+    ) -> int:
+        """
+        Register a repository.
+
+        `remote_url` is the repo's GLOBAL identity — the key that joins this index to
+        versholn's compat.json, which keys repos by URL because URLs are globally
+        unambiguous where short names are not.  `repo_slug` is a directory name and
+        `root_path` is a local path; neither is stable across machines, and neither
+        can be joined to anything.  They remain for local convenience only.
+        """
         self._conn.execute(
-            "INSERT OR IGNORE INTO git_repo(repo_slug, root_path) "
-            "VALUES (?, ?)",
-            (repo_slug, root_path),
+            "INSERT OR IGNORE INTO git_repo(repo_slug, root_path, remote_url) "
+            "VALUES (?, ?, ?)",
+            (repo_slug, root_path, remote_url),
         )
+        # A repo may be scanned before it has an origin, or its origin may change.
+        # Keep the identity current, but never overwrite a known URL with a blank.
+        if remote_url:
+            self._conn.execute(
+                "UPDATE git_repo SET remote_url = ? "
+                "WHERE root_path = ? AND remote_url != ?",
+                (remote_url, root_path, remote_url),
+            )
         self._conn.commit()
         row = self._conn.execute(
             "SELECT id FROM git_repo WHERE root_path = ?", (root_path,)
@@ -4149,7 +4236,8 @@ def scan(path: str, *, db_path: str = "") -> str:
     # caller happens to be standing.
     db = _open_db(db_path=db_path, target=scan_path, for_write=True)
     repo_slug, root_path, branch_name = _get_repo_info(scan_path)
-    repo_id = db.get_or_create_repo(repo_slug, root_path)
+    remote_url = _get_remote_url(Path(root_path))
+    repo_id = db.get_or_create_repo(repo_slug, root_path, remote_url)
     branch_id = db.get_or_create_branch(repo_id, branch_name)
 
     extractors: List[LanguageExtractor] = [
@@ -4298,7 +4386,7 @@ def status(*, db_path: str = "") -> str:
     out.append("")
 
     repo_rows = db.query(
-        "SELECT gr.repo_slug, gr.root_path, gb.branch_name "
+        "SELECT gr.repo_slug, gr.root_path, gr.remote_url, gb.branch_name "
         "FROM git_branch gb "
         "JOIN git_repo gr ON gr.id = gb.repo_id "
         "ORDER BY gr.repo_slug, gb.branch_name"
@@ -4308,6 +4396,10 @@ def status(*, db_path: str = "") -> str:
         out.append(
             f"  {row['repo_slug']} / {row['branch_name']}  ({row['root_path']})"
         )
+        # The remote URL is the global identity: without it this repo cannot be
+        # joined to a compat.json pin, and cross-repo queries cannot see it.
+        identity = row["remote_url"] or "(no remote — not joinable to compat.json)"
+        out.append(f"    identity    : {identity}")
 
     latest = db.query(
         "SELECT id, status, started_at, finished_at, "
