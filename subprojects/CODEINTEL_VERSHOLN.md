@@ -308,10 +308,13 @@ Ordered by dependency.  Each step is useful on its own.
      `validate-source` had (§9-A) and any future cross-repo query will have it too.
 
 5. **Canonical dump / import** — natural-key ordering (§4), fragments referenced via
-   `vshn://` (§7).  **Now urgent, not insurance:** the authoritative layer (§3, two
-   layers) has no other backup.  See the sequencing note below — the *backup* form
-   (natural keys, surrogate IDs re-minted on import) needs nothing from the call graph
-   and can ship first; the *content-derived-ID* form (S6) rides on step 8.
+   `vshn://` (§7).  **Reclassified: a DISTRIBUTION artifact, not a backup, and not
+   urgent.**  Backup and distribution are different jobs (see the sequencing note).
+   Backup is a plain binary file copy, needs no code, and has nothing to protect yet
+   (the authoritative layer is empty today).  The canonical *text* dump earns its keep
+   only for the 163-repo download and cross-schema reconstruction — which is not
+   near-term — so it rides with step 8, where the content-derived ID (S6 = the
+   behavioural hash) already exists.  Do **not** build it next.
 6. **Import observations, then delete `check_imports`** from versholn (§2).
    "Delete" relocates the *lint*, not the *rule*: the ban on module-level third-party
    imports is the enabling constraint and stays (see `CODEINTEL_FACTORY.md` §5).  Once
@@ -345,23 +348,43 @@ by dependency; detail lives in the factory doc, not duplicated here.
    `entity_hash`); a regeneration policy **structurally incapable of overwriting
    curated text**.  Deduped by the behaviour hash from (8) — an identical body is
    described *once*, globally, which is what makes the pass affordable at ~163 repos.
-10. **The catalogue** — cross-repo discovery search over names, signatures, extracted
-    docstrings and generated descriptions.  The mission payoff.  (A names/signatures-only
-    version could ship earlier; see the sequencing note.)
+10. **The catalogue** — cross-repo discovery search.  Two increments:
+    * **10a. Thin skeleton — buildable NOW, the recommended next build.**  Search over
+      names, signatures and extracted docstrings across the union (needs only the wired
+      union layer and already-indexed fields — structurally close to `collisions`).
+      High ROI on well-named code; a walking skeleton that settles the interface —
+      cross-repo query → ranked results → the trust contract an agent reads — *before*
+      generation money is spent.  Honest limit: weakest exactly where the problem is
+      hardest (a buried gem is buried *because* you don't know its name), which is what
+      10b fixes.
+    * **10b. Rich — the mission payoff.**  The same interface, now searching **generated
+      descriptions** (step 9).  Slots in as another `text_kind`; no rework.
 11. **Export / tree-shaking** (P1) and **`similar`** (P5) — both far easier once the
     call graph (7) and catalogue (10) exist.
 
-### Sequencing note — two live decisions (not yet made)
+### Sequencing note — RESOLVED
 
-* **Dump split.**  Step 5's *backup* form is urgent and call-graph-independent; its
-  *content-derived-ID* form depends on step 8.  Ship the backup form first, or wait and
-  ship the canonical form once?  Backing up the irreplaceable layer sooner argues for
-  the split.
-* **Catalogue timing.**  A catalogue over names/signatures/extracted docstrings (10)
-  can precede the generation pass (9); a catalogue over generated descriptions cannot.
-  Early-but-thin, or later-but-rich?
+Both decisions are made.
 
-Both interact with the factory doc's open questions (Q2–Q9), and neither is settled.
+* **Dump: no split; deferred.**  The premise that forced a split — "the irreplaceable
+  layer needs a backup now" — is false twice over.  (1) **Backup ≠ canonical dump.**
+  A backup restores this index, this machine, this schema version: that is
+  `sqlite3 .backup` / `VACUUM INTO` / a scheduled binary copy — zero code, available
+  today.  The canonical *text* dump is a *distribution* artifact (rsync deltas,
+  cross-schema reconstruction) and that need is not near-term.  (2) **Nothing is at
+  risk yet** — the authoritative layer is empty (verified: 0 approvals, 0 generated or
+  curated text, no asserted edges), and the content-derived-ID dump (step 8) lands
+  *before* the generation pass (step 9) that first fills it.  So: a plain binary backup
+  now; the canonical dump rides with step 8; it is **not** the next build.
+* **Catalogue: thin now, rich later.**  Ship the thin skeleton (10a) next — it is free,
+  useful on well-named code, and validates the interface the expensive rich version
+  (10b) will reuse without rework.  Labelled honestly as *not* the mission deliverable:
+  it cannot find the gems whose whole problem is being unsearchable by name.
+
+**Net effect on order:** the near-term build is **10a (thin catalogue)**, not step 5.
+Backup becomes a one-line operational habit.  The dependency arc 7→8→9→10b→11 is
+unchanged.  Remaining live inputs are the factory doc's Q2–Q9 (esp. Q2, who consumes
+the catalogue — which building 10a forces us to answer).
 
 ### Independent of the above
 
