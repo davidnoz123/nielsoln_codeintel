@@ -3940,6 +3940,180 @@ def test_tracked_files_only() -> None:
 
 
 # ---------------------------------------------------------------------------
+# X. Per-file provenance.
+#
+# scan_run.tree_state is repo-wide, so ONE modified file used to make the WHOLE
+# index unpublishable.  source_file now records, per file:
+#
+#   file_state — committed / modified / untracked / unknown
+#   blob_sha   — git's blob id for the indexed content, but ONLY when that content
+#                matches HEAD.  Empty otherwise, because working-tree content has
+#                no identity in git.
+#
+# Two payoffs: cacheability becomes per-file (a developer's tree is always
+# slightly dirty, and almost all of it is still reproducible), and blob_sha is a
+# content-addressed fragment key that git computes for free — identical content
+# yields an identical blob id in every repo in the constellation.
+# ---------------------------------------------------------------------------
+
+
+def test_file_provenance() -> None:
+    print("\nX. Per-file provenance (file_state, blob_sha)")
+
+    if not _git_available():
+        _assert("X: git binary available", False, "git not on PATH")
+        return
+
+    # ------------------------------------------------------------------
+    # X1. A committed file carries git's blob id; a modified one does not.
+    print("\nX1. committed vs modified")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)                      # commits mod.py
+        (tmp / "other.py").write_text("def g(): pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "other"],
+                       capture_output=True)
+
+        # Now modify ONE of the two committed files, without committing.
+        (tmp / "other.py").write_text("def g(): return 1\n", encoding="utf-8")
+
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        mod = _q1_at(db,
+            "SELECT file_state, blob_sha FROM source_file WHERE file_path = 'mod.py'")
+        oth = _q1_at(db,
+            "SELECT file_state, blob_sha FROM source_file WHERE file_path = 'other.py'")
+        _assert("X1: both files are indexed", mod is not None and oth is not None)
+
+        _assert_eq("X1: the unmodified file is 'committed'",
+            mod["file_state"], "committed")
+        _assert("X1: and carries a git blob id",
+            len(mod["blob_sha"]) == 40, f"got {mod['blob_sha']!r}")
+
+        _assert_eq("X1: the modified file is 'modified'",
+            oth["file_state"], "modified")
+        _assert_eq("X1: and has NO blob id — working-tree content is not in git",
+            oth["blob_sha"], "")
+
+        # The blob id must be git's own, not something we invented.
+        real = subprocess.run(
+            ["git", "-C", str(tmp), "rev-parse", "HEAD:mod.py"],
+            capture_output=True, text=True).stdout.strip()
+        _assert_eq("X1: blob_sha is git's blob id for the committed content",
+            mod["blob_sha"], real)
+
+    # ------------------------------------------------------------------
+    # X2. Cacheability is per file: one dirty file no longer poisons the rest.
+    print("\nX2. Per-file cacheability")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        for name in ("a", "b", "c"):
+            (tmp / f"{name}.py").write_text(f"def {name}_fn(): pass\n",
+                                            encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "abc"],
+                       capture_output=True)
+
+        (tmp / "b.py").write_text("def b_fn(): return 1\n", encoding="utf-8")  # dirty
+
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        committed = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM source_file WHERE file_state = 'committed'")["n"]
+        modified = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM source_file WHERE file_state = 'modified'")["n"]
+        _assert_eq("X2: exactly one file is modified", modified, 1)
+        _assert_eq("X2: the other three remain individually reproducible",
+            committed, 3)   # mod.py + a.py + c.py
+
+        # The repo-level flag still says dirty — correctly, because the index as a
+        # whole is not reproducible.  But most of it is.
+        row = _q1_at(db, "SELECT tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert_eq("X2: the repo as a whole is still dirty", row["tree_state"], "dirty")
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("X2: status reports per-file cacheability",
+            "3/4 files reproducible" in out, out[:900])
+
+    # ------------------------------------------------------------------
+    # X3. tree_state is DERIVED from the files actually indexed.
+    #     A modification to a file this scan never touched is irrelevant to the
+    #     facts this scan produced.
+    print("\nX3. tree_state follows what was indexed")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        sub = tmp / "sub"
+        sub.mkdir()
+        (sub / "inner.py").write_text("def inner_fn(): pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "sub"],
+                       capture_output=True)
+
+        # Dirty a file OUTSIDE the subdirectory we are about to scan.
+        (tmp / "mod.py").write_text("def f(): return 2\n", encoding="utf-8")
+
+        run_ci(["scan", str(sub)], tmp)
+        row = _q1_at(tmp / DB_REL,
+            "SELECT tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert_eq("X3: a subdir scan is clean when ITS files are unmodified",
+            row["tree_state"], "clean",
+        )
+
+    # ------------------------------------------------------------------
+    # X4. Identical content in two different repos yields the SAME blob id.
+    #     This is the content-addressed fragment key, for free.
+    print("\nX4. blob_sha dedupes across repos")
+    with tempfile.TemporaryDirectory() as ta, tempfile.TemporaryDirectory() as tb:
+        repo_a, repo_b = Path(ta), Path(tb)
+        content = "def shared_util(x):\n    return x + 1\n"
+        for repo in (repo_a, repo_b):
+            _real_git_repo(repo)
+            (repo / "util.py").write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "util"],
+                           capture_output=True)
+            run_ci(["scan", str(repo)], repo)
+
+        blob_a = _q1_at(repo_a / DB_REL,
+            "SELECT blob_sha FROM source_file WHERE file_path = 'util.py'")["blob_sha"]
+        blob_b = _q1_at(repo_b / DB_REL,
+            "SELECT blob_sha FROM source_file WHERE file_path = 'util.py'")["blob_sha"]
+
+        _assert("X4: both blob ids are present", bool(blob_a) and bool(blob_b))
+        _assert_eq("X4: identical content -> identical blob id, across repos",
+            blob_a, blob_b)
+
+        # ...and different content must not collide.
+        (repo_b / "util.py").write_text(content + "# changed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_b), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo_b), "commit", "-q", "-m", "change"],
+                       capture_output=True)
+        run_ci(["scan", str(repo_b)], repo_b)
+        blob_b2 = _q1_at(repo_b / DB_REL,
+            "SELECT blob_sha FROM source_file WHERE file_path = 'util.py'")["blob_sha"]
+        _assert("X4: different content -> different blob id", blob_a != blob_b2)
+
+    # ------------------------------------------------------------------
+    # X5. Non-git trees honestly report 'unknown' rather than guessing.
+    print("\nX5. Non-git")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "plain.py").write_text("def plain_fn(): pass\n", encoding="utf-8")
+        run_ci(["scan", str(tmp)], tmp)
+
+        row = _q1_at(tmp / DB_REL,
+            "SELECT file_state, blob_sha FROM source_file WHERE file_path = 'plain.py'")
+        _assert_eq("X5: a non-git file's state is unknown, not guessed",
+            row["file_state"], "unknown")
+        _assert_eq("X5: and it has no blob id", row["blob_sha"], "")
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -3972,6 +4146,7 @@ def main() -> None:
     test_repo_identity()
     test_registry()
     test_tracked_files_only()
+    test_file_provenance()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

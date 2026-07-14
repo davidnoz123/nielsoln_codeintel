@@ -13,3 +13,5 @@ key	version	sequence	operation	object_name	payload	notes
 20260714_002_scan_run_tree_state	1.6.0	120	add_column	scan_run	tree_state TEXT NOT NULL DEFAULT 'unknown'	clean/dirty/unknown. Only a clean scan is reproducible from commit_sha, so only clean scans are cacheable.
 20260714_003_scan_run_extractor_version	1.6.0	130	add_column	scan_run	extractor_version TEXT NOT NULL DEFAULT ''	Extraction behaviour version; the other half of the cache key.
 20260714_004_git_repo_remote_url	1.7.0	140	add_column	git_repo	remote_url TEXT NOT NULL DEFAULT ''	Canonical git remote URL: the global repo identity, and the join key to versholn's compat.json (which keys repos by URL).
+20260714_005_source_file_file_state	1.8.0	150	add_column	source_file	file_state TEXT NOT NULL DEFAULT 'unknown'	committed/modified/untracked/unknown. Where the indexed content came from; per-file reproducibility.
+20260714_006_source_file_blob_sha	1.8.0	160	add_column	source_file	blob_sha TEXT NOT NULL DEFAULT ''	Git blob id of the indexed content when it matches HEAD; '' otherwise. Content-addressed fragment cache key.

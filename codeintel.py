@@ -1097,6 +1097,85 @@ def _git_tracked_files(root: Path) -> Optional[List[Path]]:
     return sorted((root / n).resolve() for n in names)
 
 
+def _git_file_provenance(root: Path) -> Optional[Dict[str, Tuple[str, str]]]:
+    """
+    Per-file git provenance for a repo: {repo_relative_path: (file_state, blob_sha)}.
+
+    file_state answers "where did the content I indexed come from?"
+
+      'committed' — the working tree matches HEAD.  What we indexed IS the commit's
+                    content, so this file's facts are reproducible from commit_sha
+                    alone.  blob_sha is git's blob id for that content.
+      'modified'  — the working tree differs from HEAD (staged or not).  We indexed
+                    the working-tree content, which has no identity in git, so
+                    blob_sha is ''.
+      'untracked' — not in git at all.  Only reachable via an explicit single-file
+                    scan; a directory scan never indexes these.
+
+    Returns None when this is not a usable git repo (caller records 'unknown').
+
+    Two git calls for the whole repo, not one per file:
+      * `ls-tree -r HEAD` — the blob id of every path AS COMMITTED;
+      * `diff --name-only HEAD` — every path whose working tree differs from HEAD.
+
+    WHY blob_sha matters beyond bookkeeping: it is a content-addressed key that git
+    computes for free.  Identical content yields an identical blob id in every repo
+    in the constellation, so a per-file index fragment keyed on (blob_sha,
+    EXTRACTOR_VERSION) dedupes globally and is cacheable by construction.  This is
+    the fragment key CODEINTEL_VERSHOLN.md §4 asks for; git has been supplying it
+    all along.
+    """
+    def _git(*args: str) -> Optional[bytes]:
+        try:
+            out = subprocess.run(
+                ["git", "-C", str(root), *args], capture_output=True, timeout=60
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
+
+    tracked = _git_tracked_files(root)
+    if tracked is None:
+        return None
+
+    # Blob id of every path as committed.  Fails on a repo with no commits yet —
+    # which is legitimate, and means nothing is committed.
+    head_blobs: Dict[str, str] = {}
+    raw = _git("ls-tree", "-r", "-z", "HEAD")
+    if raw is not None:
+        for record in raw.decode("utf-8", "replace").split("\0"):
+            if not record:
+                continue
+            # "<mode> <type> <sha>\t<path>"
+            meta, _, path = record.partition("\t")
+            parts = meta.split()
+            if len(parts) >= 3 and path:
+                head_blobs[path] = parts[2]
+
+    modified: set = set()
+    raw = _git("diff", "--name-only", "-z", "HEAD")
+    if raw is not None:
+        modified = {
+            n for n in raw.decode("utf-8", "replace").split("\0") if n
+        }
+
+    root_res = root.resolve()
+    provenance: Dict[str, Tuple[str, str]] = {}
+    for abs_path in tracked:
+        try:
+            rel = abs_path.relative_to(root_res).as_posix()
+        except ValueError:
+            continue
+        if rel in modified or rel not in head_blobs:
+            # Modified, or staged-but-never-committed: either way the content we
+            # index is not the commit's, so it has no git identity.
+            provenance[rel] = ("modified", "")
+        else:
+            provenance[rel] = ("committed", head_blobs[rel])
+
+    return provenance
+
+
 def _untracked_source_files(root: Path, extractors: List["LanguageExtractor"]) -> List[Path]:
     """
     Source files git does not track — i.e. files that exist but are NOT indexed.
@@ -1992,16 +2071,34 @@ class CodeIndexDb:
         file_hash: str,
         language: str,
         scan_run_id: int,
+        file_state: str = "unknown",
+        blob_sha: str = "",
     ) -> int:
+        """
+        Record a scanned file.
+
+        Two hashes, answering two different questions — do not confuse them:
+
+          file_hash — sha256 of the WORKING-TREE content.  Answers "has this file
+                      changed since I last scanned it?"  Drives `stale`.
+          blob_sha  — git's blob id for the content we indexed, and only set when
+                      that content matches HEAD.  Answers "is this file's index
+                      reproducible from the commit?"  It is the content-addressed
+                      cache key for a per-file fragment.
+        """
         self._conn.execute(
             "INSERT INTO source_file"
-            "(branch_id, file_path, file_hash, language, last_scan_run_id) "
-            "VALUES (?, ?, ?, ?, ?) "
+            "(branch_id, file_path, file_hash, language, last_scan_run_id, "
+            " file_state, blob_sha) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(branch_id, file_path) DO UPDATE SET "
             "  file_hash        = excluded.file_hash, "
             "  language         = excluded.language, "
-            "  last_scan_run_id = excluded.last_scan_run_id",
-            (branch_id, file_path, file_hash, language, scan_run_id),
+            "  last_scan_run_id = excluded.last_scan_run_id, "
+            "  file_state       = excluded.file_state, "
+            "  blob_sha         = excluded.blob_sha",
+            (branch_id, file_path, file_hash, language, scan_run_id,
+             file_state, blob_sha),
         )
         row = self._conn.execute(
             "SELECT id FROM source_file "
@@ -3417,6 +3514,9 @@ class CodeScanner:
         self.branch_id = branch_id
         self.extractors = extractors
         self.repo_root = repo_root
+        # Per-file git provenance, computed once per scan (see _git_file_provenance).
+        self.file_provenance: Dict[str, Tuple[str, str]] = {}
+        self.provenance_known: bool = False
 
     def _find_extractor(self, path: Path) -> Optional[LanguageExtractor]:
         for ext in self.extractors:
@@ -3431,21 +3531,50 @@ class CodeScanner:
         If an exception escapes mid-scan, the scan_run is marked 'failed'
         rather than being left 'running'.
         """
-        commit_sha, tree_state = _get_git_provenance(self.repo_root)
+        commit_sha, _repo_tree_state = _get_git_provenance(self.repo_root)
 
-        # An explicit single-file scan is the ONLY way an untracked file can enter
-        # the index.  Honour the instruction — but say so: the index now holds a
-        # file that is not in the commit, and is therefore not reproducible from
-        # it, whatever the rest of the tree looks like.
-        if path.is_file():
-            tracked = _git_tracked_files(self.repo_root)
-            if tracked is not None and path.resolve() not in tracked:
+        self.file_provenance = _git_file_provenance(self.repo_root) or {}
+        self.provenance_known = _git_tracked_files(self.repo_root) is not None
+        file_provenance = self.file_provenance
+        provenance_known = self.provenance_known
+
+        # tree_state is DERIVED from the files this run actually indexes, not asked
+        # of git separately.  The question it answers is "is what I indexed
+        # reproducible from commit_sha?", so only the indexed files can answer it:
+        # a modification to a file this scan never touched is irrelevant to the
+        # facts this scan produced.
+        candidates = (
+            [path] if path.is_file()
+            else _collect_files(path, self.repo_root)
+        )
+        sources = [p for p in candidates if self._find_extractor(p) is not None]
+
+        if not provenance_known:
+            tree_state = "unknown"
+        else:
+            states = []
+            for p in sources:
+                rel = _repo_relative_path(p, self.repo_root)
+                states.append(file_provenance.get(rel, ("untracked", ""))[0])
+
+            if any(s == "untracked" for s in states):
+                # Only an explicit single-file scan can reach here: a directory scan
+                # never indexes untracked files.  Honour the instruction — but be
+                # honest, because the index now holds a file that is not in the
+                # commit at all.
                 tree_state = "dirty"
-                print(
-                    f"warning: {path} is not tracked by git; indexing it makes this "
-                    f"index unreproducible from {commit_sha[:12] or 'HEAD'}",
-                    file=sys.stderr,
-                )
+                for p, s in zip(sources, states):
+                    if s == "untracked":
+                        print(
+                            f"warning: {p} is not tracked by git; indexing it makes "
+                            f"this index unreproducible from "
+                            f"{commit_sha[:12] or 'HEAD'}",
+                            file=sys.stderr,
+                        )
+            elif any(s == "modified" for s in states):
+                tree_state = "dirty"
+            else:
+                tree_state = "clean"
 
         scan_run_id = self.db.create_scan_run(
             self.branch_id, commit_sha=commit_sha, tree_state=tree_state
@@ -3510,12 +3639,18 @@ class CodeScanner:
                     scanned_file_ids.add(existing_sf_id)
                 continue
 
+            file_state, blob_sha = self.file_provenance.get(
+                rel_path,
+                ("untracked" if self.provenance_known else "unknown", ""),
+            )
             source_file_id = db.upsert_source_file(
                 branch_id,
                 rel_path,
                 file_hash,
                 extractor.language_name,
                 scan_run_id,
+                file_state=file_state,
+                blob_sha=blob_sha,
             )
             scanned_file_ids.add(source_file_id)
 
@@ -4939,6 +5074,23 @@ def status(*, db_path: str = "") -> str:
         f"open drifts     : {open_drifts}",
         f"failed runs     : {failed_runs}",
     ])
+
+    # Cacheability is PER FILE, not per repo.  A single modified file used to make
+    # the whole index unpublishable; now only that file's fragment is.  On a
+    # working developer's machine — which is always slightly dirty — that is the
+    # difference between "nothing is cacheable" and "almost everything is".
+    state_rows = db.query(
+        "SELECT file_state, COUNT(*) AS n FROM source_file GROUP BY file_state"
+    )
+    if state_rows:
+        states = {r["file_state"]: r["n"] for r in state_rows}
+        committed = states.get("committed", 0)
+        total = sum(states.values())
+        parts = [f"{n} {s}" for s, n in sorted(states.items())]
+        out.append(f"file states     : {', '.join(parts)}")
+        out.append(
+            f"  cacheable     : {committed}/{total} files reproducible from the commit"
+        )
 
     # Untracked source files exist on disk but are NOT indexed, because only tracked
     # files are.  Say so.  An agent that cannot find a function must be told "it may
