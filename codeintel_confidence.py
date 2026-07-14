@@ -3748,6 +3748,198 @@ def test_registry() -> None:
 
 
 # ---------------------------------------------------------------------------
+# W. Tracked files only.
+#
+# The file LIST comes from git; the CONTENT comes from disk.  So an uncommitted
+# edit to a tracked file is still indexed, but an untracked file is not.
+#
+# Why it matters: .gitignore already says "this is not my code".  Without this,
+# vendored and generated code is indexed, and at constellation scale that does not
+# merely add noise — it BREAKS collisions and similar, because a vendored library
+# appears as the "same" function in every repo that vendors it.
+# ---------------------------------------------------------------------------
+
+
+def test_tracked_files_only() -> None:
+    print("\nW. Tracked files only")
+
+    if not _git_available():
+        _assert("W: git binary available", False, "git not on PATH")
+        return
+
+    # ------------------------------------------------------------------
+    # W1. An untracked source file is NOT indexed, but IS reported.
+    print("\nW1. Untracked source is not indexed, but is reported")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)                       # commits mod.py
+        (tmp / "brand_new.py").write_text("def newfn(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("W1: scan exits 0", r.returncode == 0, r.stderr.strip())
+
+        db = tmp / DB_REL
+        _assert("W1: the tracked file IS indexed",
+            _q1_at(db, "SELECT 1 FROM code_entity WHERE qualified_name = 'mod.f'")
+            is not None)
+        _assert("W1: the untracked file is NOT indexed",
+            _q1_at(db,
+                "SELECT 1 FROM code_entity WHERE qualified_name = 'brand_new.newfn'")
+            is None,
+            "an untracked file was indexed")
+
+        # Silence would be wrong: an agent that cannot find newfn must be told the
+        # file exists but is uncommitted, not left to conclude the code is absent.
+        out = run_ci(["status"], tmp).stdout
+        _assert("W1: status reports the untracked source file",
+            "brand_new.py" in out, out[:800])
+        _assert("W1: status explains why it is not indexed",
+            "NOT indexed" in out, out[:800])
+
+    # ------------------------------------------------------------------
+    # W2. Content still comes from DISK: an uncommitted edit to a tracked file
+    #     is indexed.  This is the common case while working, and must not break.
+    print("\nW2. Uncommitted edits to tracked files are still indexed")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        # mod.py is tracked and committed as "def f(): pass".  Edit without committing.
+        (tmp / "mod.py").write_text(
+            "def f(): pass\ndef added_later(): pass\n", encoding="utf-8")
+
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+        _assert("W2: the uncommitted edit is indexed",
+            _q1_at(db,
+                "SELECT 1 FROM code_entity WHERE qualified_name = 'mod.added_later'")
+            is not None,
+            "content must come from the working tree, not the commit")
+
+    # ------------------------------------------------------------------
+    # W3. .gitignore does the excluding — vendored/generated code stays out.
+    #     This is what stops `collisions` filling up with other people's code.
+    print("\nW3. Gitignored trees are not indexed")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+
+        vendor = tmp / "vendor"
+        vendor.mkdir()
+        (vendor / "thirdparty.py").write_text(
+            "def vendored_fn(): pass\n", encoding="utf-8")
+        (tmp / ".gitignore").write_text("vendor/\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", ".gitignore"],
+                       capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "ignore vendor"],
+                       capture_output=True)
+
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+        _assert("W3: gitignored vendored code is NOT indexed",
+            _q1_at(db,
+                "SELECT 1 FROM code_entity "
+                "WHERE qualified_name = 'vendor.thirdparty.vendored_fn'") is None,
+            "vendored code would poison collisions and similar")
+        _assert("W3: a gitignored file is not reported as untracked either",
+            "thirdparty.py" not in run_ci(["status"], tmp).stdout)
+
+    # ------------------------------------------------------------------
+    # W4. tree_state now means what it should: TRACKED content differs from HEAD.
+    print("\nW4. Untracked files no longer make the tree 'dirty'")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        (tmp / "scratch.py").write_text("def scratch(): pass\n", encoding="utf-8")
+
+        run_ci(["scan", str(tmp)], tmp)
+        row = _q1_at(tmp / DB_REL,
+            "SELECT tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        # A stray scratch file says nothing about whether the INDEXED code is
+        # reproducible — and it is not indexed at all.
+        _assert_eq("W4: an untracked file leaves the tree clean",
+            row["tree_state"], "clean")
+
+        out = run_ci(["status"], tmp).stdout
+        _assert("W4: and the index is therefore cacheable",
+            "cacheable     : yes" in out, out[:600])
+
+    # ------------------------------------------------------------------
+    # W5. ...but modifying a TRACKED file still does.
+    print("\nW5. Tracked modifications still mark the tree dirty")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        (tmp / "mod.py").write_text("def f(): return 99\n", encoding="utf-8")
+
+        run_ci(["scan", str(tmp)], tmp)
+        row = _q1_at(tmp / DB_REL,
+            "SELECT tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert_eq("W5: a modified tracked file marks the tree dirty",
+            row["tree_state"], "dirty")
+
+    # ------------------------------------------------------------------
+    # W6. An explicit single-file scan of an untracked file is honoured — and is
+    #     honest that the resulting index is no longer reproducible.
+    print("\nW6. Explicitly scanning an untracked file")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        loose = tmp / "loose.py"
+        loose.write_text("def loose_fn(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(loose)], tmp)
+        _assert("W6: the explicit instruction is honoured",
+            r.returncode == 0, r.stderr.strip())
+        _assert("W6: it IS indexed when named explicitly",
+            _q1_at(tmp / DB_REL,
+                "SELECT 1 FROM code_entity WHERE qualified_name = 'loose.loose_fn'")
+            is not None)
+        _assert("W6: but a warning is printed",
+            "not tracked" in r.stderr, r.stderr[:300])
+        row = _q1_at(tmp / DB_REL,
+            "SELECT tree_state FROM scan_run ORDER BY id DESC LIMIT 1")
+        _assert_eq("W6: and the index is marked not reproducible",
+            row["tree_state"], "dirty")
+
+    # ------------------------------------------------------------------
+    # W7. A subdirectory scan uses the repo's tracked list, filtered to the prefix.
+    print("\nW7. Subdirectory scan of a git repo")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _real_git_repo(tmp)
+        sub = tmp / "sub"
+        sub.mkdir()
+        (sub / "inner.py").write_text("def inner_fn(): pass\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(tmp), "commit", "-q", "-m", "sub"],
+                       capture_output=True)
+
+        run_ci(["scan", str(sub)], tmp)
+        db = tmp / DB_REL
+        _assert("W7: the subdirectory's tracked file is indexed",
+            _q1_at(db,
+                "SELECT 1 FROM code_entity WHERE qualified_name = 'sub.inner.inner_fn'")
+            is not None)
+        _assert("W7: a file outside the prefix is not scanned by a subdir scan",
+            _q1_at(db, "SELECT 1 FROM source_file WHERE file_path = 'mod.py'") is None)
+
+    # ------------------------------------------------------------------
+    # W8. Non-git trees still fall back to the filesystem walk.
+    print("\nW8. Non-git fallback")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / "plain.py").write_text("def plain_fn(): pass\n", encoding="utf-8")
+
+        r = run_ci(["scan", str(tmp)], tmp)
+        _assert("W8: a non-git directory still scans", r.returncode == 0,
+            r.stderr.strip())
+        _assert("W8: its files are indexed via the filesystem walk",
+            _q1_at(tmp / DB_REL,
+                "SELECT 1 FROM code_entity WHERE qualified_name = 'plain.plain_fn'")
+            is not None)
+
+
+# ---------------------------------------------------------------------------
 
 
 def main() -> None:
@@ -3779,6 +3971,7 @@ def main() -> None:
     test_scan_provenance()
     test_repo_identity()
     test_registry()
+    test_tracked_files_only()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

@@ -71,7 +71,11 @@ SCANNER_VERSION = "codeintel 1.7.0"
 # SCANNER_VERSION is far too coarse for that job — a CLI flag or a docstring fix
 # would invalidate the entire shared cache for no reason.  A change to the AST
 # walk must invalidate it; a change to help text must not.
-EXTRACTOR_VERSION = "1.0.0"
+# 2.0.0 — the scanner now indexes only git-TRACKED files (previously it walked the
+#         filesystem).  This changes which entities exist in an index, so every
+#         cached fragment built by an earlier extractor must be rebuilt.  That is
+#         precisely the job this constant exists to do.
+EXTRACTOR_VERSION = "2.0.0"
 
 # The version of the embedded SCHEMA_SQL below — the schema a brand-new
 # database starts from, before any migration in codeintel_migrations.tsv is
@@ -590,28 +594,23 @@ def _get_git_provenance(root: Path) -> Tuple[str, str]:
             return content, "unknown"
         return "", "unknown"
 
-    porcelain = _git("status", "--porcelain")
+    # Untracked files are deliberately EXCLUDED from this judgement
+    # (--untracked-files=no).
+    #
+    # tree_state answers exactly one question: "is what we indexed reproducible
+    # from commit_sha?"  Since only TRACKED files are indexed (see
+    # _git_tracked_files), an untracked file cannot affect the index and therefore
+    # cannot affect its reproducibility.  A stray scratch script in the working
+    # directory says nothing about whether the code is reproducible.
+    #
+    # This also removes the need to special-case our own .codeintel/ output: it is
+    # untracked, so it no longer makes every scanned repo look dirty.  Untracked
+    # SOURCE files are a completeness matter, not a reproducibility one, and are
+    # reported separately (see _untracked_source_files).
+    porcelain = _git("status", "--porcelain", "--untracked-files=no")
     if porcelain is None:
         return sha, "unknown"
-
-    # Ignore our own database when judging the tree.  A scan writes
-    # <repo>/.codeintel/, so in a repo that has not yet gitignored it, the
-    # scanner's own output would show up as an untracked change and report every
-    # tree as dirty — the tool declaring itself unreproducible because it ran.
-    # The index must never be an input to its own cacheability.
-    #
-    # Everything else counts, including untracked files: an untracked .py IS
-    # indexed but is NOT in the commit, so the resulting index genuinely cannot
-    # be reproduced from commit_sha alone.
-    changes = []
-    for line in porcelain.splitlines():
-        path = line[3:].strip().strip('"') if len(line) > 3 else ""
-        if path.startswith(f"{DB_DIR_NAME}/") or path == DB_DIR_NAME:
-            continue
-        if line.strip():
-            changes.append(line)
-
-    return sha, ("dirty" if changes else "clean")
+    return sha, ("dirty" if porcelain.strip() else "clean")
 
 
 def _normalise_remote_url(url: str) -> str:
@@ -1057,14 +1056,104 @@ _IGNORE_DIRS = frozenset({
 })
 
 
-def _collect_files(root: Path) -> List[Path]:
+def _git_tracked_files(root: Path) -> Optional[List[Path]]:
     """
-    Collect all files under root, skipping directories whose names are in
-    _IGNORE_DIRS.  Returns a sorted list of absolute Path objects.
+    Files tracked by git under `root`, or None if this is not a usable git repo.
+
+    THE FILE LIST COMES FROM GIT; THE CONTENT COMES FROM DISK.  So an uncommitted
+    *edit* to a tracked file is still indexed (that is the common case while
+    working), but an untracked file is not.
+
+    Why tracked-only:
+
+      * `.gitignore` already encodes "this is not my code", per repo, maintained by
+        the repo's owner.  Using it retires the hardcoded _IGNORE_DIRS guess and is
+        correct for every repo rather than approximately right for most.
+
+      * Vendored and generated code would otherwise be indexed — and at
+        constellation scale that does not merely add noise, it BREAKS the
+        cross-repo features: a vendored library appears as the "same" function in
+        every repo that vendors it, so `collisions` and `similar` fill up with
+        findings that are not the user's code at all.
+
+      * It makes tree_state mean what it should.  Dirtiness should mean "tracked
+        content differs from the commit", not "there is a stray file in the
+        directory".
+
+    Returns None (not []) when git cannot answer, so the caller can fall back to a
+    filesystem walk.  An empty repo legitimately yields [].
     """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached"],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+
+    names = [n for n in out.stdout.decode("utf-8", "replace").split("\0") if n]
+    return sorted((root / n).resolve() for n in names)
+
+
+def _untracked_source_files(root: Path, extractors: List["LanguageExtractor"]) -> List[Path]:
+    """
+    Source files git does not track — i.e. files that exist but are NOT indexed.
+
+    These are reported rather than silently ignored.  A brand-new module that has
+    not been `git add`ed is invisible to the index, and an agent must be told that
+    rather than concluding the code does not exist.  Respects .gitignore, so build
+    output and vendored trees are not reported as missing.
+    """
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z",
+             "--others", "--exclude-standard"],
+            capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+
+    found: List[Path] = []
+    for name in out.stdout.decode("utf-8", "replace").split("\0"):
+        if not name:
+            continue
+        p = (root / name).resolve()
+        if any(e.supports_path(p) for e in extractors):
+            found.append(p)
+    return sorted(found)
+
+
+def _collect_files(root: Path, repo_root: Optional[Path] = None) -> List[Path]:
+    """
+    Collect the files to index under `root`.
+
+    Prefers git's tracked-file list (see _git_tracked_files).  Falls back to a
+    filesystem walk for non-git trees — which have no reproducibility story anyway
+    (tree_state is 'unknown' for them) — and for anything git cannot answer.
+    """
+    tracked = _git_tracked_files(repo_root or root)
+    if tracked is not None:
+        prefix = root.resolve()
+        if prefix.is_file():
+            return [prefix] if prefix in tracked else []
+        return [p for p in tracked if _is_within(p, prefix)]
+
     result: List[Path] = []
     _collect_files_inner(root, result)
     return sorted(result)
+
+
+def _is_within(path: Path, prefix: Path) -> bool:
+    """True if `path` is `prefix` or lies beneath it."""
+    try:
+        path.relative_to(prefix)
+        return True
+    except ValueError:
+        return False
 
 
 def _collect_files_inner(dir_path: Path, result: List[Path]) -> None:
@@ -3302,6 +3391,14 @@ class PythonAstExtractor(LanguageExtractor):
         return result
 
 
+def _default_extractors() -> List[LanguageExtractor]:
+    """The extractors, in priority order.  One definition, used everywhere."""
+    return [
+        SqlSchemaExtractor(),
+        PythonAstExtractor(),
+    ]
+
+
 class CodeScanner:
     """
     Walks a path, dispatches each file to the first matching LanguageExtractor,
@@ -3335,6 +3432,21 @@ class CodeScanner:
         rather than being left 'running'.
         """
         commit_sha, tree_state = _get_git_provenance(self.repo_root)
+
+        # An explicit single-file scan is the ONLY way an untracked file can enter
+        # the index.  Honour the instruction — but say so: the index now holds a
+        # file that is not in the commit, and is therefore not reproducible from
+        # it, whatever the rest of the tree looks like.
+        if path.is_file():
+            tracked = _git_tracked_files(self.repo_root)
+            if tracked is not None and path.resolve() not in tracked:
+                tree_state = "dirty"
+                print(
+                    f"warning: {path} is not tracked by git; indexing it makes this "
+                    f"index unreproducible from {commit_sha[:12] or 'HEAD'}",
+                    file=sys.stderr,
+                )
+
         scan_run_id = self.db.create_scan_run(
             self.branch_id, commit_sha=commit_sha, tree_state=tree_state
         )
@@ -3359,9 +3471,12 @@ class CodeScanner:
         entities_observed = 0
         drifts_detected = 0
 
+        # The tracked-file list is a property of the REPO, not of the subdirectory
+        # being scanned, so it must be asked for at the repo root and then filtered
+        # to the scan prefix.
         candidates = (
             [path] if path.is_file()
-            else _collect_files(path)
+            else _collect_files(path, self.repo_root)
         )
 
         # Track source_file IDs touched this run (for vanished-file detection).
@@ -4241,10 +4356,7 @@ def scan(path: str, *, db_path: str = "") -> str:
     repo_id = db.get_or_create_repo(repo_slug, root_path, remote_url)
     branch_id = db.get_or_create_branch(repo_id, branch_name)
 
-    extractors: List[LanguageExtractor] = [
-        SqlSchemaExtractor(),
-        PythonAstExtractor(),
-    ]
+    extractors: List[LanguageExtractor] = _default_extractors()
     scanner = CodeScanner(db, branch_id, extractors, Path(root_path))
     scan_run_id, files_scanned, entities_observed, drifts_detected = scanner.scan(
         scan_path
@@ -4828,6 +4940,29 @@ def status(*, db_path: str = "") -> str:
         f"failed runs     : {failed_runs}",
     ])
 
+    # Untracked source files exist on disk but are NOT indexed, because only tracked
+    # files are.  Say so.  An agent that cannot find a function must be told "it may
+    # be in a file you haven't committed", not left to conclude the code is absent.
+    for row in repo_rows:
+        root = Path(row["root_path"])
+        untracked = _untracked_source_files(root, _default_extractors())
+        if untracked:
+            out.append("")
+            out.append(
+                f"untracked source: {len(untracked)} file(s) present but NOT indexed "
+                f"(only tracked files are)"
+            )
+            for p in untracked[:10]:
+                try:
+                    shown = p.relative_to(root).as_posix()
+                except ValueError:
+                    shown = str(p)
+                out.append(f"    {shown}")
+            if len(untracked) > 10:
+                out.append(f"    ... and {len(untracked) - 10} more")
+            out.append("    git add them to have them indexed.")
+        break  # one repo root per DB in the normal one-DB-per-repo model
+
     db.close()
     return "\n".join(out)
 
@@ -5106,10 +5241,7 @@ def _extract_source_entity_snapshot(
         start_line, end_line, detection_method, body_hash,
         signature_text, docstring_text
     """
-    extractors: List[LanguageExtractor] = [
-        SqlSchemaExtractor(),
-        PythonAstExtractor(),
-    ]
+    extractors: List[LanguageExtractor] = _default_extractors()
     extractor: Optional[LanguageExtractor] = None
     for ext in extractors:
         if ext.supports_path(path):
