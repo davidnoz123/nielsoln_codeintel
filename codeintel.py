@@ -2382,6 +2382,40 @@ class CodeIndexDb:
                  row["id"]),
             )
 
+    def entity_source(self, entity_id: int) -> str:
+        """The current source text of an entity, best-effort.
+
+        Read from the repo root recorded at scan time (git_repo.root_path), so it does
+        not depend on the caller's cwd or on --db_path.  Returns '' if the location or
+        file cannot be read.  This is the raw material a model-backed annotator reads;
+        the deterministic stub does not need it.
+
+        Note: this reads the file as it is on disk NOW.  If the file was modified since
+        the scan, the text may not correspond to the entity's stored body hash — annotate
+        a clean tree (see `stale`) for reproducible descriptions.
+        """
+        row = self._conn.execute(
+            "SELECT gr.root_path, sf.file_path, el.start_line, el.end_line "
+            "FROM entity_location el "
+            "JOIN source_file sf ON sf.id = el.source_file_id "
+            "JOIN git_branch gb ON gb.id = sf.branch_id "
+            "JOIN git_repo gr ON gr.id = gb.repo_id "
+            "WHERE el.entity_id = ? "
+            "ORDER BY el.scan_run_id DESC, el.id DESC LIMIT 1",
+            (entity_id,),
+        ).fetchone()
+        if row is None:
+            return ""
+        try:
+            lines = (Path(row["root_path"]) / row["file_path"]).read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines()
+        except OSError:
+            return ""
+        start = max(1, row["start_line"] or 1)
+        end = row["end_line"] or start
+        return "\n".join(lines[start - 1:end])
+
     # ------------------------------------------------------------------
     # Drift event
 
@@ -5391,8 +5425,103 @@ class StubAnnotator(Annotator):
         }
 
 
+class ClaudeAnnotator(Annotator):
+    """A model-backed engine: asks Claude to describe a function from its source.
+
+    The `anthropic` package is a THIRD-PARTY dependency, and this codebase forbids
+    module-level third-party imports (versholn's `check_imports` rule — the same rule
+    the factory's per-path dependency model rests on).  The import is therefore
+    function-local by construction: constructing a ClaudeAnnotator costs nothing and
+    needs nothing installed; only a real `describe()` call imports and calls the SDK.
+    That is why the default engine can stay the offline stub while this one waits,
+    unused and dependency-free, until explicitly selected with `--engine claude`.
+
+    Credentials resolve the SDK's normal way (ANTHROPIC_API_KEY, or an `ant auth login`
+    profile); this never prompts for a key.  The model defaults to the current Opus and
+    can be overridden with $CODEINTEL_ANNOTATE_MODEL — a cheaper model (e.g. Haiku) is
+    a reasonable choice for a large bulk pass, but that is the operator's call to make.
+
+    Unlike the stub, this engine reads the body and does NOT force identity-independence
+    beyond instructing the model to describe behaviour rather than restate the name —
+    two genuinely-identical vendored copies still produce the same description because
+    their inputs match, which is all cross-repo dedup needs.
+    """
+
+    name = "claude"
+    version = "1"
+
+    _SCHEMA: Dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "function": {"type": "string"},
+            "params": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                    },
+                    "required": ["name", "description"],
+                    "additionalProperties": False,
+                },
+            },
+            "returns": {"type": "string"},
+        },
+        "required": ["function", "params", "returns"],
+        "additionalProperties": False,
+    }
+
+    _SYSTEM = (
+        "You document Python functions for a code-reuse catalogue: other engineers "
+        "search these descriptions to decide whether a function already does what they "
+        "need.  Describe what the function DOES, factually and concisely, from the code "
+        "shown.  Describe behaviour, not the function's name.  Give one or two sentences "
+        "for the function, one clause for each named parameter, and one clause for the "
+        "return.  Do not speculate beyond the code; if behaviour depends on a callee you "
+        "cannot see, say so plainly rather than guessing."
+    )
+
+    def __init__(self) -> None:
+        self.model = os.environ.get(
+            "CODEINTEL_ANNOTATE_MODEL", "claude-opus-4-8"
+        ).strip() or "claude-opus-4-8"
+
+    def describe(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        import anthropic  # third-party: function-local by the check_imports rule
+
+        params = list(request.get("params") or [])
+        calls = sorted({c for c in (request.get("calls") or [])})
+        user = (
+            f"Signature:\n{request.get('signature', '')}\n\n"
+            f"Source:\n{request.get('body', '') or '(body unavailable)'}\n\n"
+            f"Parameters: {', '.join(params) if params else '(none)'}\n"
+            f"Calls: {', '.join(calls) if calls else '(none tracked)'}"
+        )
+        client = anthropic.Anthropic()
+        resp = client.messages.create(
+            model=self.model,
+            max_tokens=1024,
+            system=self._SYSTEM,
+            output_config={
+                "format": {"type": "json_schema", "schema": self._SCHEMA},
+                "effort": "low",
+            },
+            messages=[{"role": "user", "content": user}],
+        )
+        text = next(b.text for b in resp.content if b.type == "text")
+        data = json.loads(text)
+        described = {p["name"]: p["description"] for p in data.get("params", [])}
+        return {
+            "function": data["function"],
+            "params": {p: described.get(p, "") for p in params},
+            "returns": data.get("returns", ""),
+        }
+
+
 ANNOTATORS: Dict[str, Annotator] = {
-    StubAnnotator.name: StubAnnotator(),
+    StubAnnotator.name:   StubAnnotator(),
+    ClaudeAnnotator.name: ClaudeAnnotator(),
 }
 
 
@@ -5437,10 +5566,12 @@ def annotate(
     'generated' tier.  When a body changes, its generated description is refreshed while
     any curated one is left standing for a human to re-confirm.
 
-    The default engine is a deterministic offline STUB that spends no tokens; a real
-    model-backed engine is chosen with --engine once wired.  --refresh re-describes even
-    functions whose description is already current; --limit caps the number of distinct
-    functions described in one run (0 = no limit), for cost-controlled chunking.
+    The default engine is a deterministic offline STUB that spends no tokens.  Pass
+    `--engine claude` for real model-generated descriptions (uses the Anthropic SDK's
+    normal credentials; model defaults to Opus, override with $CODEINTEL_ANNOTATE_MODEL).
+    --refresh re-describes even functions whose description is already current; --limit
+    caps the number of distinct functions described in one run (0 = no limit), which is
+    the lever for cost-controlled chunking of a paid pass.
 
     Staleness here is single-function (did the body change?).  A callee changing without
     this body changing is not yet detected — that is what the transitive behavioural hash
@@ -5478,10 +5609,14 @@ def annotate(
         functions_written = 0
         for _key, group in capped:
             rep = group[0]
+            # The body is read only for the representative that is actually described
+            # (once per distinct function, after the incremental/limit filters), so a
+            # cheap stub run never touches the filesystem for skipped functions.
             result = annotator.describe({
                 "signature": rep["signature"],
                 "params":    rep["params"],
                 "calls":     rep["calls"],
+                "body":      db.entity_source(rep["entity_id"]),
             })
             engine_calls += 1
             for t in group:

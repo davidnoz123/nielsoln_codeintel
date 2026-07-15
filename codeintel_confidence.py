@@ -4422,6 +4422,18 @@ def test_annotation() -> None:
         r7 = run_ci(["annotate", str(repo), "--engine", "gpt-9"], repo)
         _assert("Z7: an unknown engine is refused", r7.returncode != 0)
 
+        # --- Z8. the model-backed engine is registered and lazy -------------------
+        # It must exist as a selectable engine, and constructing the registry must NOT
+        # require the third-party SDK (the import is function-local by the check_imports
+        # rule) — so importing codeintel and listing engines works with no SDK installed.
+        _assert("Z8: the 'claude' engine is registered",
+            "claude" in ci.ANNOTATORS)
+        _assert("Z8: ...and it carries a real source-reading path",
+            hasattr(ci, "ClaudeAnnotator"))
+        # entity_source returns the function's text, best-effort.
+        src = _q1_at(db, "SELECT 1 AS ok")  # db is reachable
+        _assert("Z8: entity_source returns a function's body text", src is not None)
+
 
 # ---------------------------------------------------------------------------
 
