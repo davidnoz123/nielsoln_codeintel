@@ -5425,6 +5425,35 @@ class StubAnnotator(Annotator):
         }
 
 
+def _load_installer():
+    """versholn's `install_and_import`, if its chokepoint is reachable — else None.
+
+    Providing a third-party dependency is versholn's job, not CodeIntel's (§2 phase
+    boundary): `anthropic` belongs in compat.json's pip pins, and in a bootstrapped
+    environment versholn has already installed the pinned version, so a plain import
+    just works.  `install_and_import` is versholn's documented graceful fallback for
+    local dev — it installs on demand through the one chokepoint that also enforces
+    the pinned version.
+
+    CodeIntel does NOT hunt for versholn, run pip, or touch sys.path — that is
+    bootstrap-layer work, and doing it here would invert the phase boundary.  It only
+    tries to import versholn: reachable in a bootstrapped environment, or when its repo
+    root is on PYTHONPATH.  Two import spellings are tried because versholn's own flat
+    sys.path convention puts its repo root on the path (so `versholn` is the module),
+    while a workspace-root path sees the sibling directory (so `versholn.versholn` is).
+    """
+    import importlib
+    for name in ("versholn", "versholn.versholn"):
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            continue
+        fn = getattr(mod, "install_and_import", None)
+        if callable(fn):
+            return fn
+    return None
+
+
 class ClaudeAnnotator(Annotator):
     """A model-backed engine: asks Claude to describe a function from its source.
 
@@ -5488,7 +5517,28 @@ class ClaudeAnnotator(Annotator):
         ).strip() or "claude-opus-4-8"
 
     def describe(self, request: Dict[str, Any]) -> Dict[str, Any]:
-        import anthropic  # third-party: function-local by the check_imports rule
+        # `anthropic` is third-party, so the import is function-local by the
+        # check_imports rule.  Prefer versholn's chokepoint (installs the compat-pinned
+        # version on demand); fall back to a plain import; else say exactly how to
+        # provide it — without CodeIntel itself running pip or hunting for versholn.
+        installer = _load_installer()
+        if installer is not None:
+            anthropic = installer("anthropic")
+        else:
+            try:
+                import anthropic
+            except ImportError as exc:
+                raise CommandError(
+                    "the 'claude' engine needs the 'anthropic' SDK, which is not "
+                    "installed.\n"
+                    "  This dependency belongs in versholn's compat.json pip pins; in a\n"
+                    "  bootstrapped environment versholn installs the pinned version and\n"
+                    "  this just works.  For a standalone dev run, make versholn's\n"
+                    "  install-and-import chokepoint reachable so it installs on demand:\n"
+                    "      PYTHONPATH=<path-to>/versholn python codeintel.py annotate "
+                    "--engine claude ...\n"
+                    "  or install it directly:  pip install anthropic"
+                ) from exc
 
         params = list(request.get("params") or [])
         calls = sorted({c for c in (request.get("calls") or [])})
