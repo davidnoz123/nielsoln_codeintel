@@ -60,7 +60,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 # This program's version.
-SCANNER_VERSION = "codeintel 1.7.0"
+SCANNER_VERSION = "codeintel 1.9.0"
 
 # The version of the *extraction behaviour* — bumped ONLY when the facts the
 # extractors produce change (the AST walk, the SQL state machine, hashing).
@@ -2277,6 +2277,110 @@ class CodeIndexDb:
             (entity_id, hash_kind),
         ).fetchone()
         return row["hash_value"] if row else None
+
+    # ------------------------------------------------------------------
+    # Entity annotation — the semantic layer (system of record)
+
+    def annotation_targets(self) -> List[Dict[str, Any]]:
+        """Every active function that could carry a generated description.
+
+        One dict per function with the raw material an annotator reads — signature,
+        current body hash, ordered parameter names, and what it calls — plus the body
+        hash its existing generated description was written from (None if none), so a
+        caller can tell missing / stale / current apart.  Params and calls are scoped
+        to the latest complete scan: the current picture of the code.
+        """
+        latest = self._conn.execute(
+            "SELECT MAX(id) AS sid FROM scan_run WHERE status = 'complete'"
+        ).fetchone()
+        latest_scan = latest["sid"] if latest else None
+
+        ents = self._conn.execute(
+            "SELECT ce.id AS entity_id, ce.qualified_name, ce.name, "
+            "       bh.hash_value AS body_sha256, "
+            "       (SELECT text_body FROM entity_text "
+            "        WHERE entity_id = ce.id AND text_kind = 'signature') AS signature "
+            "FROM code_entity ce "
+            "JOIN entity_hash bh ON bh.entity_id = ce.id AND bh.hash_kind = 'body_sha256' "
+            "  AND bh.scan_run_id = (SELECT MAX(eh2.scan_run_id) FROM entity_hash eh2 "
+            "    WHERE eh2.entity_id = ce.id AND eh2.hash_kind = 'body_sha256') "
+            "WHERE ce.entity_type = 'python_function' AND ce.lifecycle_status = 'active' "
+            "ORDER BY ce.qualified_name"
+        ).fetchall()
+
+        params: Dict[int, List[str]] = {}
+        calls: Dict[int, List[str]] = {}
+        if latest_scan is not None:
+            for r in self._conn.execute(
+                "SELECT owner_entity_id AS eid, symbol_name FROM symbol_observation "
+                "WHERE access_kind = 'param' AND scan_run_id = ? ORDER BY id",
+                (latest_scan,),
+            ):
+                seen = params.setdefault(r["eid"], [])
+                if r["symbol_name"] not in seen:
+                    seen.append(r["symbol_name"])
+            for r in self._conn.execute(
+                "SELECT caller_entity_id AS eid, call_text FROM call_observation "
+                "WHERE scan_run_id = ? AND call_text IS NOT NULL AND call_text != '' "
+                "ORDER BY id",
+                (latest_scan,),
+            ):
+                calls.setdefault(r["eid"], []).append(r["call_text"])
+
+        gen_src: Dict[int, str] = {}
+        for r in self._conn.execute(
+            "SELECT entity_id, source_body_sha256 FROM entity_annotation "
+            "WHERE tier = 'generated' AND annotation_kind = 'function'"
+        ):
+            gen_src[r["entity_id"]] = r["source_body_sha256"]
+
+        targets: List[Dict[str, Any]] = []
+        for e in ents:
+            eid = e["entity_id"]
+            targets.append({
+                "entity_id":        eid,
+                "qualified_name":   e["qualified_name"],
+                "name":             e["name"],
+                "signature":        e["signature"] or "",
+                "body_sha256":      e["body_sha256"],
+                "params":           params.get(eid, []),
+                "calls":            calls.get(eid, []),
+                "generated_source": gen_src.get(eid),
+            })
+        return targets
+
+    def upsert_generated_annotation(
+        self, entity_id: int, annotation_kind: str, target: str, body: str,
+        source_body_sha256: str, engine: str, engine_version: str, created_at: str,
+    ) -> None:
+        """Write one GENERATED annotation.
+
+        Structurally cannot touch curated text: every statement here is scoped to
+        tier = 'generated', so a human correction (tier = 'curated') is never seen,
+        never updated, never deleted by a regeneration pass.
+        """
+        row = self._conn.execute(
+            "SELECT id FROM entity_annotation "
+            "WHERE entity_id = ? AND annotation_kind = ? AND target = ? "
+            "AND tier = 'generated'",
+            (entity_id, annotation_kind, target),
+        ).fetchone()
+        if row is None:
+            self._conn.execute(
+                "INSERT INTO entity_annotation"
+                "(entity_id, annotation_kind, target, tier, body, "
+                " source_body_sha256, engine, engine_version, created_at) "
+                "VALUES (?, ?, ?, 'generated', ?, ?, ?, ?, ?)",
+                (entity_id, annotation_kind, target, body,
+                 source_body_sha256, engine, engine_version, created_at),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE entity_annotation SET body = ?, source_body_sha256 = ?, "
+                "engine = ?, engine_version = ?, created_at = ? WHERE id = ?",
+                (body, source_body_sha256, engine, engine_version, created_at,
+                 row["id"]),
+            )
 
     # ------------------------------------------------------------------
     # Drift event
@@ -5225,6 +5329,191 @@ def collisions(
     return "\n".join(out)
 
 
+# ---------------------------------------------------------------------------
+# Annotation engine
+#
+# The MECHANISM below (enumeration, dedup, staleness, non-destructive storage) is
+# deterministic and CodeIntel's job.  The ENGINE — what actually writes a
+# description — is pluggable and lives behind this interface.  The default engine
+# is a deterministic STUB that calls no model and spends no tokens, so the whole
+# pipeline is exercisable offline and asserted on exactly; a real model-backed
+# engine plugs in here later without the mechanism changing.
+#
+# Descriptions are deliberately IDENTITY-INDEPENDENT — they describe what the code
+# does, never its name or location.  That is what lets an identical function body,
+# vendored into many repos, be described once and the result shared.  Note the
+# sharing is CROSS-repo: within one database every function has a unique name, so
+# the dedup key (which includes the body hash, and thus the def line) coincides only
+# across databases.  Real within-repo dedup needs the name-normalised behavioural
+# hash (FACTORY.md §6, step 8); global dedup needs the cross-repo fragment store.
+# The mechanism is built now so both upgrades are a change of key, not of structure.
+# ---------------------------------------------------------------------------
+
+
+class Annotator:
+    """The annotation ENGINE: produces descriptions for one function.
+
+    `describe(request)` receives the material an annotator may read — signature,
+    ordered params, and what the function calls — and returns
+    ``{'function': str, 'params': {name: str}, 'returns': str}``.  It must not read
+    or emit the function's name or location: see the identity-independence note above.
+    """
+
+    name = "base"
+    version = "0"
+
+    def describe(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        raise NotImplementedError
+
+
+class StubAnnotator(Annotator):
+    """A deterministic, offline stand-in for a real model.
+
+    Spends no tokens and does no I/O; its output is a pure function of the request,
+    so the confidence harness can assert on it exactly.  Every line is visibly a
+    stub and must never be mistaken for a real description.
+    """
+
+    name = "stub"
+    version = "1"
+
+    def describe(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        params = list(request.get("params") or [])
+        calls = sorted({c for c in (request.get("calls") or [])})
+        summary = (
+            f"[stub] a function taking {len(params)} parameter(s); "
+            f"calls {', '.join(calls) if calls else 'nothing tracked'}."
+        )
+        return {
+            "function": summary,
+            "params": {p: f"[stub] parameter {p!r}." for p in params},
+            "returns": "[stub] the function's return value.",
+        }
+
+
+ANNOTATORS: Dict[str, Annotator] = {
+    StubAnnotator.name: StubAnnotator(),
+}
+
+
+def _annotation_dedup_key(target: Dict[str, Any]) -> str:
+    """A digest of everything the engine reads.
+
+    Two functions share a key only if their signature, parameters, calls AND body
+    all match.  Grouping on it means the engine is invoked once per distinct key and
+    the result fanned out.  The body hash is included so two functions that merely
+    share a signature never collide — soundness first.
+
+    Within one database this key is effectively unique per function (the body hash
+    embeds the def line, hence the name), so the grouping rarely fires today.  It
+    becomes effective when the key is swapped for the name-normalised behavioural
+    hash (step 8) or when the pass runs across repos via the fragment store.  Built
+    now so those are a change of key, not of structure.
+    """
+    import hashlib as _hashlib
+    parts = [
+        target.get("signature", ""),
+        "|".join(target.get("params", [])),
+        "|".join(sorted({c for c in target.get("calls", [])})),
+        target.get("body_sha256", ""),
+    ]
+    return _hashlib.sha256("\x00".join(parts).encode("utf-8")).hexdigest()
+
+
+def annotate(
+    target: str = ".", *, db_path: str = "", engine: str = "stub",
+    limit: int = 0, refresh: bool = False,
+) -> str:
+    """Attach generated descriptions to functions — incrementally, non-destructively.
+
+    For each function, records a description of the function and of each of its
+    arguments, derived from the code and what it calls.  Runs incrementally: only
+    functions with no current generated description (or a stale one) are visited, so
+    re-running is cheap and resumable.  Groups by content so the engine is called once
+    per distinct function; today that is once per function within a repo, and becomes
+    real deduplication across repos and under the behavioural hash (step 8).
+
+    Curated descriptions (human corrections) are NEVER touched: this writes only the
+    'generated' tier.  When a body changes, its generated description is refreshed while
+    any curated one is left standing for a human to re-confirm.
+
+    The default engine is a deterministic offline STUB that spends no tokens; a real
+    model-backed engine is chosen with --engine once wired.  --refresh re-describes even
+    functions whose description is already current; --limit caps the number of distinct
+    functions described in one run (0 = no limit), for cost-controlled chunking.
+
+    Staleness here is single-function (did the body change?).  A callee changing without
+    this body changing is not yet detected — that is what the transitive behavioural hash
+    (FACTORY.md §6, roadmap step 8) will add.
+    """
+    annotator = ANNOTATORS.get(engine)
+    if annotator is None:
+        raise CommandError(
+            f"unknown annotation engine: {engine!r}.  "
+            f"known: {', '.join(sorted(ANNOTATORS))}"
+        )
+
+    scan_path = Path(target).resolve()
+    db = _open_db(require_existing=True, db_path=db_path, target=scan_path, for_write=True)
+    try:
+        targets = db.annotation_targets()
+
+        # Incremental: a function is visited when it has no generated description, or a
+        # stale one (source body hash != current), unless --refresh forces all.
+        def needs(t: Dict[str, Any]) -> bool:
+            return refresh or t["generated_source"] != t["body_sha256"]
+
+        todo = [t for t in targets if needs(t)]
+
+        # Deduplicate by content: the engine is called once per distinct function.
+        by_key: Dict[str, List[Dict[str, Any]]] = {}
+        for t in todo:
+            by_key.setdefault(_annotation_dedup_key(t), []).append(t)
+
+        groups = list(by_key.items())
+        capped = groups[: limit] if limit and limit > 0 else groups
+
+        now = _utcnow()
+        engine_calls = 0
+        functions_written = 0
+        for _key, group in capped:
+            rep = group[0]
+            result = annotator.describe({
+                "signature": rep["signature"],
+                "params":    rep["params"],
+                "calls":     rep["calls"],
+            })
+            engine_calls += 1
+            for t in group:
+                eid = t["entity_id"]
+                body_sha = t["body_sha256"]
+                db.upsert_generated_annotation(
+                    eid, "function", "", result["function"],
+                    body_sha, annotator.name, annotator.version, now)
+                for pname in t["params"]:
+                    pdesc = result["params"].get(pname)
+                    if pdesc is not None:
+                        db.upsert_generated_annotation(
+                            eid, "param", pname, pdesc,
+                            body_sha, annotator.name, annotator.version, now)
+                db.upsert_generated_annotation(
+                    eid, "return", "", result["returns"],
+                    body_sha, annotator.name, annotator.version, now)
+                functions_written += 1
+        db.commit()
+    finally:
+        db.close()
+
+    total = len(targets)
+    still_todo = len(todo) - functions_written
+    return (
+        f"annotate ({annotator.name} v{annotator.version}): "
+        f"{functions_written} function(s) described in {engine_calls} engine call(s); "
+        f"{total - len(todo)} already current; {max(0, still_todo)} left "
+        f"(raise --limit or re-run)."
+    )
+
+
 def status(*, db_path: str = "") -> str:
     """Show DB health, schema versions, and scan statistics."""
     # Deliberately NOT for_write=True.  status is the diagnostic: if it refused
@@ -6822,6 +7111,7 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "validate_source":          validate_source,
     "registry":                 registry,
     "collisions":               collisions,
+    "annotate":                 annotate,
     # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
     # problem of approving the management functions before any TextCallable is
     # approved.  The 5 management functions themselves are NOT listed here —

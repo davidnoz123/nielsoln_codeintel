@@ -4289,6 +4289,140 @@ def test_collisions() -> None:
         _assert_eq("Y8: ...and claims no collisions", rep["module"], [])
 
 
+def test_annotation() -> None:
+    print("\nZ. Semantic annotation layer (generated / curated descriptions)")
+
+    if not _git_available():
+        _assert("Z: git binary available", False, "git not on PATH")
+        return
+
+    ci = _load_codeintel()
+
+    def _fn_desc(db, qn):
+        row = _q1_at(db,
+            "SELECT body FROM v_entity_annotation_current "
+            "WHERE qualified_name = ? AND annotation_kind = 'function' AND tier = 'generated'",
+            (qn,))
+        return row["body"] if row else None
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        repo = tmp / "repo"
+        # add / other: two differently-named functions with identical shape (2 params,
+        # no calls).  fetch: calls add.  The shapes let us probe identity-independence.
+        _make_repo_with(repo, "https://github.com/t/anno.git", {
+            "m.py":
+                "def add(a, b):\n    return a + b\n\n"
+                "def other(a, b):\n    return b - a\n\n"
+                "def fetch(u, r):\n    return add(r, 1)\n",
+        })
+        run_ci(["scan", str(repo)], repo)
+        db = repo / DB_REL
+
+        # --- Z1. annotate writes generated function/param/return descriptions -----
+        r = run_ci(["annotate", str(repo)], repo)
+        _assert("Z1: annotate exits 0", r.returncode == 0, r.stderr.strip())
+        kinds = {
+            (x["annotation_kind"], x["target"])
+            for x in _qall_at(db,
+                "SELECT annotation_kind, target FROM v_entity_annotation_current "
+                "WHERE qualified_name = 'm.add'")
+        }
+        _assert("Z1: the function is described", ("function", "") in kinds)
+        _assert("Z1: EACH parameter is described",
+            ("param", "a") in kinds and ("param", "b") in kinds)
+        _assert("Z1: the return is described", ("return", "") in kinds)
+        tier = _q1_at(db,
+            "SELECT tier, is_current FROM v_entity_annotation_current "
+            "WHERE qualified_name = 'm.add' AND annotation_kind = 'function'")
+        _assert_eq("Z1: it is a generated description", tier["tier"], "generated")
+        _assert_eq("Z1: and it is current", tier["is_current"], 1)
+
+        # --- Z2. descriptions are identity-independent ----------------------------
+        # add and other differ only in name and body text; same shape (2 params, no
+        # calls).  An identity-independent engine gives them the SAME description.
+        _assert("Z2: two same-shape functions get identical descriptions "
+                "(the name is not baked in)",
+            _fn_desc(db, "m.add") == _fn_desc(db, "m.other"))
+        _assert("Z2: the description reflects what the function calls",
+            "add" in (_fn_desc(db, "m.fetch") or ""))
+
+        # --- Z3. incremental / idempotent -----------------------------------------
+        r2 = run_ci(["annotate", str(repo)], repo)
+        _assert("Z3: a second run describes nothing new",
+            "0 function(s) described" in r2.stdout, r2.stdout.strip())
+
+        # --- Z4. the dedup key is sound (unit) ------------------------------------
+        base = {"signature": "def f(x):", "params": ["x"], "calls": ["g"],
+                "body_sha256": "AAA"}
+        k = ci._annotation_dedup_key
+        _assert("Z4: identical content -> identical key", k(base) == k(dict(base)))
+        _assert("Z4: a different body -> different key",
+            k(base) != k({**base, "body_sha256": "BBB"}))
+        _assert("Z4: different calls -> different key",
+            k(base) != k({**base, "calls": ["h"]}))
+
+        # --- Z5. curated is irreplaceable: a regeneration cannot touch it ----------
+        eid = _q1_at(db, "SELECT id FROM code_entity "
+            "WHERE name = 'add' AND lifecycle_status = 'active'")["id"]
+        bh = _q1_at(db, "SELECT hash_value FROM entity_hash "
+            "WHERE entity_id = ? AND hash_kind = 'body_sha256' "
+            "ORDER BY scan_run_id DESC LIMIT 1", (eid,))["hash_value"]
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "INSERT INTO entity_annotation(entity_id, annotation_kind, target, tier, "
+            "body, source_body_sha256, engine, engine_version, created_at) "
+            "VALUES (?, 'function', '', 'curated', 'HUMAN: adds a and b', ?, 'human', '', 't')",
+            (eid, bh))
+        conn.commit(); conn.close()
+
+        run_ci(["annotate", str(repo), "--refresh"], repo)
+        cur = _q1_at(db, "SELECT body FROM entity_annotation "
+            "WHERE entity_id = ? AND tier = 'curated' AND annotation_kind = 'function'",
+            (eid,))
+        _assert("Z5: --refresh leaves curated text untouched",
+            cur is not None and cur["body"] == "HUMAN: adds a and b")
+        _assert("Z5: generated and curated coexist for one entity",
+            _q1_at(db, "SELECT COUNT(*) AS n FROM entity_annotation "
+                "WHERE entity_id = ? AND annotation_kind = 'function'", (eid,))["n"] == 2)
+
+        # --- Z6. a body change makes descriptions STALE, and re-annotate refreshes
+        # the generated one while the curated one is left standing for a human -------
+        (repo / "m.py").write_text(
+            "def add(a, b):\n    return a + b + 0\n\n"
+            "def other(a, b):\n    return b - a\n\n"
+            "def fetch(u, r):\n    return add(r, 1)\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-aqm", "change add"],
+                       capture_output=True)
+        run_ci(["scan", str(repo)], repo)
+
+        both = {r_["tier"]: r_["is_current"] for r_ in _qall_at(db,
+            "SELECT tier, is_current FROM v_entity_annotation_current "
+            "WHERE qualified_name = 'm.add' AND annotation_kind = 'function'")}
+        _assert("Z6: a body change makes the generated description stale",
+            both.get("generated") == 0)
+        _assert("Z6: ...and the curated one stale too (it described the old body)",
+            both.get("curated") == 0)
+
+        run_ci(["annotate", str(repo)], repo)
+        after = {r_["tier"]: r_["is_current"] for r_ in _qall_at(db,
+            "SELECT tier, is_current FROM v_entity_annotation_current "
+            "WHERE qualified_name = 'm.add' AND annotation_kind = 'function'")}
+        _assert("Z6: re-annotate brings the generated description current",
+            after.get("generated") == 1)
+        _assert("Z6: ...but the curated one still stands, stale, for a human",
+            after.get("curated") == 0)
+        curated_after = _q1_at(db, "SELECT body FROM entity_annotation "
+            "WHERE entity_id = ? AND tier = 'curated' AND annotation_kind = 'function'",
+            (eid,))
+        _assert("Z6: ...with its text intact",
+            curated_after["body"] == "HUMAN: adds a and b")
+
+        # --- Z7. an unknown engine is refused -------------------------------------
+        r7 = run_ci(["annotate", str(repo), "--engine", "gpt-9"], repo)
+        _assert("Z7: an unknown engine is refused", r7.returncode != 0)
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -4324,6 +4458,7 @@ def main() -> None:
     test_tracked_files_only()
     test_file_provenance()
     test_collisions()
+    test_annotation()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)
