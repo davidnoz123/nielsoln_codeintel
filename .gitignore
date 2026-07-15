@@ -3,6 +3,8 @@ old/
 __pycache__/
 *.pyc
 
+locals.txt
+
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

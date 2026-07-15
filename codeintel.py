@@ -5425,6 +5425,31 @@ class StubAnnotator(Annotator):
         }
 
 
+def _load_locals(path: Optional[Path] = None) -> Dict[str, str]:
+    """Read `locals.txt` at the repo root — machine-local, git-ignored config.
+
+    A plain KEY=value file (one per line; blanks and #-comments skipped; the value is
+    everything after the first '='), the same convention the sibling repos already use
+    for local settings and secrets.  Used here for ANTHROPIC_API_KEY so a dev run needs
+    no exported environment variable.  Never commit it — it holds secrets (.gitignore
+    excludes it).  Missing or unreadable file returns {}.
+    """
+    if path is None:
+        path = Path(__file__).resolve().parent / "locals.txt"
+    out: Dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        key, value = s.split("=", 1)
+        out[key.strip()] = value.strip()
+    return out
+
+
 def _load_installer():
     """versholn's `install_and_import`, if its chokepoint is reachable — else None.
 
@@ -5548,7 +5573,18 @@ class ClaudeAnnotator(Annotator):
             f"Parameters: {', '.join(params) if params else '(none)'}\n"
             f"Calls: {', '.join(calls) if calls else '(none tracked)'}"
         )
-        client = anthropic.Anthropic()
+        # Credentials: an exported env var wins; otherwise ANTHROPIC_API_KEY from
+        # locals.txt at the repo root (git-ignored).  Only pass api_key when we found
+        # one, so an ANTHROPIC_AUTH_TOKEN / ant-profile setup still resolves normally.
+        api_key = (os.environ.get("ANTHROPIC_API_KEY")
+                   or _load_locals().get("ANTHROPIC_API_KEY", ""))
+        if not api_key and not os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+            raise CommandError(
+                "no Anthropic credentials for the 'claude' engine.\n"
+                "  Put a line  ANTHROPIC_API_KEY=sk-ant-...  in locals.txt at the repo\n"
+                "  root (beside codeintel.py; git-ignored), or export ANTHROPIC_API_KEY."
+            )
+        client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
         resp = client.messages.create(
             model=self.model,
             max_tokens=1024,

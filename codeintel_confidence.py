@@ -4434,6 +4434,23 @@ def test_annotation() -> None:
         src = _q1_at(db, "SELECT 1 AS ok")  # db is reachable
         _assert("Z8: entity_source returns a function's body text", src is not None)
 
+        # --- Z9. locals.txt is parsed for credentials -----------------------------
+        locals_file = tmp / "locals.txt"
+        locals_file.write_text(
+            "# machine-local secrets\n"
+            "ANTHROPIC_API_KEY=sk-ant-test-key\n"
+            "\n"
+            "OTHER=has=equals=in=value\n",
+            encoding="utf-8")
+        loaded = ci._load_locals(locals_file)
+        _assert_eq("Z9: ANTHROPIC_API_KEY read from locals.txt",
+            loaded.get("ANTHROPIC_API_KEY"), "sk-ant-test-key")
+        _assert("Z9: comments and blank lines are skipped", "#" not in "".join(loaded))
+        _assert_eq("Z9: value splits on the first '=' only",
+            loaded.get("OTHER"), "has=equals=in=value")
+        _assert_eq("Z9: a missing locals.txt is empty, not an error",
+            ci._load_locals(tmp / "nope.txt"), {})
+
 
 # ---------------------------------------------------------------------------
 
