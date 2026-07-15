@@ -343,11 +343,31 @@ by dependency; detail lives in the factory doc, not duplicated here.
    rsync-optimal, reuse-by-hash form.  **Two hashes** — behaviour (staleness of a
    *description*) and environment (staleness of a *test result / compat entry*).
    Q8/Q9 in the factory doc **must be settled before the first hashing pass runs.**
-9. **Semantics schema + generation pass** (`FACTORY.md` §3).  The three text tiers
-   (extracted / generated / curated); generation provenance (model, version, source
-   `entity_hash`); a regeneration policy **structurally incapable of overwriting
-   curated text**.  Deduped by the behaviour hash from (8) — an identical body is
-   described *once*, globally, which is what makes the pass affordable at ~163 repos.
+9. ~~**Semantics schema + generation pass**~~ (`FACTORY.md` §3) — **SUBSTRATE SHIPPED**
+   (schema 1.9.0; commits `110ccab`, `e2acaf6`, `1167fe0`, `c4ed27b`).  Built: the
+   `entity_annotation` table and `v_entity_annotation_current` view; the tiers
+   (generated / curated — extracted docstrings already existed as `entity_text`);
+   provenance (engine, engine_version, source body hash); a regeneration policy
+   **structurally incapable of overwriting curated text** (enforced + tested); the
+   incremental, resumable `annotate` command; a pluggable engine (deterministic offline
+   **stub** for tests, real **claude** for descriptions) reached through versholn's
+   `install_and_import`; and credentials via a git-ignored `locals.txt`.  Agents consume
+   it under `CODEINTEL_AGENT_CONTRACT.md` §14.
+
+   **Two things are deliberately deferred to their proper step, not skipped:**
+   * *Dedup is inert for now.*  The dedup key is `(signature, params, calls, body-hash)`,
+     which within one repo is unique per function — so "describe an identical body once,
+     globally" does **not** fire yet.  It becomes real under the behavioural hash (8,
+     name-normalised within-repo) and the cross-repo fragment store (§4).  Built so both
+     are a change of key, not of structure.
+   * *Staleness is single-function.*  `is_current` tracks this body only; a callee change
+     that leaves this body untouched is not yet detected — the transitive behavioural
+     hash (8) closes that.  Honestly recorded in the contract so agents don't over-trust
+     a fresh description.
+
+   Remaining before this step is *fully* done: swap the dedup key to the behavioural
+   hash (rides on 8); source the model-version pin from compat.json rather than
+   installing unconstrained.
 10. **The catalogue** — cross-repo discovery search.  Two increments:
     * **10a. Thin skeleton — buildable NOW, the recommended next build.**  Search over
       names, signatures and extracted docstrings across the union (needs only the wired

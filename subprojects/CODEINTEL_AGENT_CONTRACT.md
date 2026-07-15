@@ -238,3 +238,35 @@ Agents must not assume:
 Each repo is scoped to the branch its head scan indexed — the same branch
 `registry` reports on.  A name that exists only on some other branch of a peer
 is not a collision, because nobody can import it.
+
+## 14. Semantic annotations (generated and curated descriptions)
+
+CodeIntel stores descriptions of a function and of each of its arguments, produced
+by `annotate`, in `entity_annotation` and read via `v_entity_annotation_current`.
+These are the semantic layer the reuse catalogue searches.  They may live nowhere
+in the source — a generated description is deliberately not written back to the code.
+
+Two tiers, with different trust:
+
+- **generated** — an AI's claim about what the code does.  **Trust it to FIND code,
+  never to BELIEVE it.**  It is inferred, and can be confidently wrong; the model
+  sees the function's own body, signature and the *names* it calls, but **not the
+  callee bodies**, so anything depending on a callee is a guess (a good engine says
+  so rather than inventing).  Use a generated description to shortlist; read the
+  source before relying on it.
+- **curated** — a human correction of a generated description.  Authoritative.  It is
+  irreplaceable and a regeneration pass is structurally incapable of overwriting it.
+
+Freshness — trust `is_current`:
+
+- `is_current = 1` — the description was written from the body the entity currently
+  has.
+- `is_current = 0` — the body changed since; the description is **stale, not wrong**.
+  A generated one will be refreshed by the next `annotate`; a curated one is left
+  standing for a human to re-confirm.
+
+Staleness is currently **single-function**: it tracks whether *this* body changed.
+A callee changing without this body changing is not yet caught — that awaits the
+transitive behavioural hash (`CODEINTEL_VERSHOLN.md` §8, `FACTORY.md` §6).  Until
+then, treat a fresh generated description as "current as of this function's own
+text", not "current as of everything it transitively calls".
