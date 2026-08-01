@@ -60,7 +60,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 # This program's version.
-SCANNER_VERSION = "codeintel 1.9.0"
+SCANNER_VERSION = "codeintel 1.10.0"
 
 # The version of the *extraction behaviour* — bumped ONLY when the facts the
 # extractors produce change (the AST walk, the SQL state machine, hashing).
@@ -75,7 +75,7 @@ SCANNER_VERSION = "codeintel 1.9.0"
 #         filesystem).  This changes which entities exist in an index, so every
 #         cached fragment built by an earlier extractor must be rebuilt.  That is
 #         precisely the job this constant exists to do.
-EXTRACTOR_VERSION = "2.0.0"
+EXTRACTOR_VERSION = "2.1.0"
 
 # The version of the embedded SCHEMA_SQL below — the schema a brand-new
 # database starts from, before any migration in codeintel_migrations.tsv is
@@ -2496,6 +2496,41 @@ class CodeIndexDb:
             ),
         )
 
+    def insert_import_observation(
+        self,
+        entity_id: int,
+        source_file_id: int,
+        scan_run_id: int,
+        module_root: str,
+        module_full: str,
+        bound_name: str,
+        import_position: str,
+        relative_level: int,
+        start_line: int,
+        end_line: int,
+        confidence: str,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO import_observation"
+            "(entity_id, source_file_id, scan_run_id,"
+            " module_root, module_full, bound_name, import_position,"
+            " relative_level, start_line, end_line, confidence)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                entity_id,
+                source_file_id,
+                scan_run_id,
+                module_root,
+                module_full,
+                bound_name,
+                import_position,
+                relative_level,
+                start_line,
+                end_line,
+                confidence,
+            ),
+        )
+
     def drift_event_exists(self, drift_event_id: int) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM drift_event WHERE id = ?",
@@ -3170,6 +3205,7 @@ class PythonAstExtractor(LanguageExtractor):
                 "detection_method": "python_ast",
                 "body_text": content,
                 "texts": module_texts,
+                "imports": self._import_observations(tree.body, "module"),
             }
         )
 
@@ -3332,6 +3368,7 @@ class PythonAstExtractor(LanguageExtractor):
                 "detection_method": "python_ast",
                 "body_text": body_text,
                 "texts": texts,
+                "imports": self._import_observations(node.body, "class"),
             }
         )
 
@@ -3401,11 +3438,80 @@ class PythonAstExtractor(LanguageExtractor):
                 "texts": texts,
                 "calls": calls,
                 "symbols": symbols,
+                "imports": self._import_observations(node.body, "function"),
             }
         )
 
         # Recurse into the function body; nested items have context='function'
         self._walk(node.body, module_qname, qname, "function", lines, records)
+
+    @staticmethod
+    def _import_observations(body: list, import_position: str) -> List[Dict[str, Any]]:
+        """
+        Every import statement directly owned by this entity, and where it sits.
+
+        Records the MODULE being imported, not merely the name it binds.
+        `symbol_observation` stores the binding — so `from pathlib import Path`
+        recorded `Path` and lost `pathlib` entirely, which is the wrong half for
+        dependency analysis: you pin `pathlib`, not `Path`.
+
+        `import_position` is the datum versholn's `check_imports` rule is enforced
+        from.  Note that **'module' and 'class' both execute at import time** — a
+        third-party import in a class body is exactly as eager as one at the top of
+        the file, and treating only top-level imports as eager would let the rule be
+        evaded by indentation.  Only 'function' defers.
+
+        Descends through transparent containers (if/try/with/...) because
+        `try: import ujson except ImportError: import json` at the top of a file is
+        still module-level.  Stops at a nested def or class, which collects its own.
+        """
+        out: List[Dict[str, Any]] = []
+        stack: list = list(body)
+        while stack:
+            n = stack.pop(0)
+
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue                      # a nested entity owns its own imports
+
+            if isinstance(n, ast.Import):
+                for alias in n.names:
+                    full = alias.name
+                    root = full.split(".")[0]
+                    out.append({
+                        "module_root":     root,
+                        "module_full":     full,
+                        "bound_name":      alias.asname or root,
+                        "import_position": import_position,
+                        "relative_level":  0,
+                        "start_line":      n.lineno,
+                        "end_line":        getattr(n, "end_lineno", n.lineno),
+                        "confidence":      "observed",
+                    })
+                continue
+
+            if isinstance(n, ast.ImportFrom):
+                level = n.level or 0
+                module_full = n.module or ""
+                # A relative import (`from . import x`) names no distributable
+                # package, so it has no root: it can never be a third-party
+                # dependency, and recording one would create a false violation.
+                root = "" if level else module_full.split(".")[0]
+                for alias in n.names:
+                    out.append({
+                        "module_root":     root,
+                        "module_full":     module_full,
+                        "bound_name":      alias.asname or alias.name,
+                        "import_position": import_position,
+                        "relative_level":  level,
+                        "start_line":      n.lineno,
+                        "end_line":        getattr(n, "end_lineno", n.lineno),
+                        "confidence":      "observed",
+                    })
+                continue
+
+            stack.extend(ast.iter_child_nodes(n))
+
+        return out
 
     @staticmethod
     def _collect_symbol_observations(
@@ -3844,6 +3950,21 @@ class CodeScanner:
                         sym["start_line"],
                         sym["end_line"],
                         sym["confidence"],
+                    )
+
+                for imp in rec.get("imports", []):
+                    db.insert_import_observation(
+                        entity_id,
+                        source_file_id,
+                        scan_run_id,
+                        imp["module_root"],
+                        imp["module_full"],
+                        imp["bound_name"],
+                        imp["import_position"],
+                        imp["relative_level"],
+                        imp["start_line"],
+                        imp["end_line"],
+                        imp["confidence"],
                     )
 
                 for text_kind, text_body in rec.get("texts", []):
@@ -4694,6 +4815,171 @@ def find(name: str, *, db_path: str = "") -> str:
         out.append(f"[{row['entity_type']}] {row['qualified_name']}{loc}")
 
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# check-imports — the enabling constraint, enforced from the index
+#
+# versholn bans module-level third-party imports.  That rule is not a startup-cost
+# optimisation: it is what makes the reachable subgraph determine the true dependency
+# set, because a dependency is not real unless you call the function that imports it
+# (`CODEINTEL_FACTORY.md` §5).  It is the enabling constraint for the whole factory.
+#
+# Roadmap step 6 relocates ENFORCEMENT of that rule from versholn's `ast` re-walk to a
+# query over data CodeIntel already collects.  It deletes the *lint*, never the *rule*.
+#
+# The ordering is load-bearing, and there is a trap in it worth naming.  The roadmap
+# says: first this query runs green in CI, then versholn's copy is deleted.  But until
+# `import_observation` existed, CodeIntel recorded *only function-local* imports — so
+# an enforcing query would have run green **vacuously**, over a table that structurally
+# could not contain a violation, and versholn's real lint would have been deleted on the
+# strength of it.  A check that cannot go red is not a check; it is a false guarantee.
+# Hence the harness mutation-tests this command by planting a violation.
+# ---------------------------------------------------------------------------
+
+
+def _stdlib_module_names() -> frozenset:
+    """
+    The standard library's top-level module names.
+
+    Refuses to guess.  Without this set every third-party import would be
+    indistinguishable from `os`, and the lint would have to choose between silently
+    passing everything (fatal) and failing everything (useless).  Saying "cannot
+    tell" is the same ethos as `Workspace.read_index_head`.
+    """
+    names = getattr(sys, "stdlib_module_names", None)
+    if not names:
+        raise CommandError(
+            "cannot identify the standard library on this interpreter "
+            f"(Python {sys.version_info.major}.{sys.version_info.minor}; "
+            "sys.stdlib_module_names needs 3.10+).  Refusing to guess, because a "
+            "wrong answer here makes the lint pass imports it should refuse."
+        )
+    return frozenset(names)
+
+
+def check_imports(*, db_path: str = "", format: str = "text") -> str:
+    """Find third-party imports that execute at import time — the check_imports rule.
+
+    versholn bans module-level third-party imports.  A dependency is only real if you
+    call the function that imports it, and that is what lets a repo's true dependency
+    footprint be computed from the paths actually reached rather than from its declared
+    requirements.  A module-level third-party import breaks that: the cost is paid the
+    moment anything in the file is touched.
+
+    Reports every import that executes at import time and names a distributable
+    package.  **Class-body imports count** — a class body runs at import time exactly
+    as the module level does, so exempting it would let the rule be evaded by
+    indentation.
+
+    Exempt, and why:
+      relative imports   `from . import x` names no distributable package
+      the standard library   always present; nothing to pin
+      the repo's own top-level modules   first-party, not a dependency
+
+    Exits non-zero when violations exist, so CI can gate on it.
+    """
+    if format not in ("text", "json"):
+        raise CommandError("format must be text or json")
+
+    stdlib = _stdlib_module_names()
+    db = _open_db(require_existing=True, db_path=db_path)
+    try:
+        # Scope to the branch the head scan indexed.  An unscoped query would pick up
+        # top-level module names from every branch the database has ever seen, and
+        # those names EXEMPT imports as first-party — so a stale branch could silence
+        # a real violation.  Widening the first-party set narrows the violation set,
+        # which is the dangerous direction.
+        head = (
+            "(SELECT branch_id FROM scan_run WHERE status = 'complete' "
+            " ORDER BY id DESC LIMIT 1)"
+        )
+        own_files = [
+            r["file_path"]
+            for r in db.query(
+                f"SELECT file_path FROM source_file "
+                f"WHERE branch_id = {head} AND language = 'python'"
+            )
+        ]
+        first_party = set(_top_level_names(own_files))
+
+        rows = db.query(
+            "SELECT owner_qualified_name, owner_entity_type, file_path, module_root, "
+            "module_full, bound_name, import_position, relative_level, start_line "
+            "FROM v_import_observation_current "
+            "WHERE executes_at_import = 1 "
+            "ORDER BY file_path, start_line"
+        )
+    finally:
+        db.close()
+
+    violations: List[Dict[str, Any]] = []
+    exempt = {"relative": 0, "stdlib": 0, "first_party": 0}
+    for row in rows:
+        if row["relative_level"]:
+            exempt["relative"] += 1
+            continue
+        root = row["module_root"]
+        if not root or root in stdlib:
+            exempt["stdlib"] += 1
+            continue
+        if root in first_party:
+            exempt["first_party"] += 1
+            continue
+        violations.append(
+            {
+                "module":          root,
+                "module_full":     row["module_full"],
+                "bound_name":      row["bound_name"],
+                "file_path":       row["file_path"],
+                "start_line":      row["start_line"],
+                "owner":           row["owner_qualified_name"],
+                "import_position": row["import_position"],
+            }
+        )
+
+    report: Dict[str, Any] = {
+        "rule":       "no third-party imports that execute at import time",
+        "violations": violations,
+        "summary": {
+            "checked":     len(rows),
+            "violations":  len(violations),
+            "exempt":      exempt,
+            "first_party": sorted(first_party),
+        },
+    }
+
+    if not violations:
+        if format == "json":
+            return json.dumps(report, indent=2, default=str)
+        return (
+            f"check-imports: PASS\n"
+            f"  {len(rows)} import(s) execute at import time, none third-party\n"
+            f"  exempt: {exempt['stdlib']} stdlib, {exempt['first_party']} first-party, "
+            f"{exempt['relative']} relative"
+        )
+
+    # A violation is a failure, not a report: exit non-zero so CI gates on it.
+    if format == "json":
+        raise CommandError(json.dumps(report, indent=2, default=str))
+
+    lines = [
+        f"check-imports: FAIL — {len(violations)} third-party import(s) run at "
+        f"import time",
+        "",
+        "  A dependency is only real if you call the function that imports it.",
+        "  These are paid the moment anything in the file is touched.",
+        "",
+    ]
+    for v in violations:
+        where = "class body" if v["import_position"] == "class" else "module level"
+        lines.append(
+            f"  {v['file_path']}:{v['start_line']}  {v['module']}  "
+            f"({where}, in {v['owner']})"
+        )
+    lines.append("")
+    lines.append("  Move each into the function that needs it.")
+    raise CommandError("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------
@@ -7930,6 +8216,8 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     # knows about other repos and the questions asked of it stay together.
     # staticmethod, not classmethod: from_mapping pairs aliases by id(), and each
     # access to a classmethod builds a fresh bound method with a different id.
+    "check-imports":            check_imports,
+    "check_imports":            check_imports,
     "registry":                 Workspace.registry,
     "collisions":               Workspace.collisions,
     "catalogue":                Workspace.catalogue,

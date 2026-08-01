@@ -93,8 +93,26 @@ Depending on a forty-dependency host repo costs nothing if the code actually rea
 inside it touches only the standard library.  The rule looked like a startup-cost
 optimisation.  It is in fact the enabling constraint for the whole factory.
 
-CodeIntel **already records function-local imports** (`symbol_observation`, agent
-contract §12).  The missing piece is a call graph good enough to make them transitive.
+CodeIntel records imports in `import_observation`, each carrying the **module** it names
+and the **position** it sits at — `module`, `class` or `function`.  `module` and `class`
+both execute at import time; only `function` defers.  `codeintel check-imports` enforces
+the rule from that table.
+
+> **Corrected 2026-08-01.**  This section previously read *"CodeIntel already records
+> function-local imports (`symbol_observation`) — the missing piece is a call graph."*
+> That was true and badly misleading.  `symbol_observation` recorded function-local
+> imports **and nothing else**: module-level imports were never captured at all, and it
+> stored the *bound name* rather than the module, so `from pathlib import Path` recorded
+> `Path` and lost `pathlib`.  An enforcing query written against it would have run green
+> **vacuously**, over a table structurally incapable of holding a violation — and by the
+> handoff ordering below, versholn's real lint would then have been deleted on the
+> strength of that green.  A check that cannot go red is not a check; it is a false
+> guarantee, and it would have removed the guard on the constraint this whole section
+> calls the foundation of the factory.  Hence `check-imports` is mutation-tested: the
+> harness plants a violation and requires the lint to catch it.
+
+The missing piece for reachability remains a call graph good enough to make imports
+transitive — but note that **first-party detection is not yet settled** (below).
 
 ### What a reachable set makes computable
 
@@ -264,6 +282,33 @@ dependency model.  So the ordering is load-bearing:
 
 > **First** CodeIntel records module-level position and the enforcing query runs green in
 > CI; **then** versholn's copy is deleted.  Never the reverse.
+
+**Green is necessary but not sufficient — the query must also be able to go red.**  See
+the correction above: the ordering guard is satisfiable vacuously, and was.  Before
+deleting versholn's lint, require both that `check-imports` passes on the repo *and*
+that it fails on a planted violation.
+
+### OPEN: what counts as first-party?  — blocks deleting versholn's lint
+
+`check-imports` exempts three things: relative imports, the standard library, and the
+repo's own **top-level** module names.  Run across the workspace, seven of nine repos
+pass; the two failures expose that the third exemption is too narrow, in two distinct
+ways:
+
+* **A sub-package on `sys.path`.**  `geo_tools` reports `app` seven times.  `app` is its
+  own code — `roof_overlay_prototype/app/` — but it is not a *repo-root* entry, so the
+  top-level-names test does not see it.  It becomes importable because that directory
+  lands on `sys.path` at run time.
+* **A sibling repo.**  `geo_tools` reports `versholn`.  versholn is first-party to the
+  *constellation* and is the bootstrap every repo is expected to import; it is simply
+  not first-party to `geo_tools`.  `Workspace` already knows every repo's top-level
+  names — `collisions` computes exactly that — so the constellation-wide answer is
+  available and unused here.
+
+Both are **over**-reports, so the lint fails safe: it cannot silently pass a real
+violation.  But a lint with known false positives cannot be put in CI, and CI adoption is
+the precondition for deleting versholn's copy.  Settle first-party scope — repo-root
+only, repo-wide, or constellation-wide — before that handoff.
 
 ## 6. The behavioural hash — why the static call graph is load-bearing
 

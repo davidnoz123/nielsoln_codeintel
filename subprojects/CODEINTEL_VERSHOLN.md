@@ -316,6 +316,23 @@ Ordered by dependency.  Each step is useful on its own.
    near-term — so it rides with step 8, where the content-derived ID (S6 = the
    behavioural hash) already exists.  Do **not** build it next.
 6. **Import observations, then delete `check_imports`** from versholn (§2).
+   **SUBSTRATE SHIPPED** (schema 1.10.0, extractor 2.1.0): `import_observation` records
+   every import with the **module** it names and its **position** (`module` / `class` /
+   `function`), and `codeintel check-imports` enforces the rule from it, exiting non-zero
+   so CI can gate on it.  Class-body imports count — a class body runs at import time, so
+   exempting it would let the rule be evaded by indentation.
+
+   Building it corrected a false premise in `FACTORY.md` §5: the old `symbol_observation`
+   data held function-local imports **only**, and stored the bound name rather than the
+   module, so the enforcing query would have run green over a table that could not contain
+   a violation.  **Deleting versholn's lint on that green would have left the enabling
+   constraint unguarded.**  `check-imports` is therefore mutation-tested, not merely
+   tested.
+
+   **Still blocking the deletion:** first-party scope is unsettled — the lint currently
+   over-reports a repo's own sub-packages and its sibling repos (`FACTORY.md` §5, "OPEN:
+   what counts as first-party?").  It fails safe, but a lint with known false positives
+   cannot go in CI, and CI is the precondition for the handoff.
    "Delete" relocates the *lint*, not the *rule*: the ban on module-level third-party
    imports is the enabling constraint and stays (see `CODEINTEL_FACTORY.md` §5).  Once
    CodeIntel records each import's module-level-vs-function-local position, the lint

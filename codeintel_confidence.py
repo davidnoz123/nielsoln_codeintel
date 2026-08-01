@@ -2857,9 +2857,9 @@ def test_db_path_and_version_semantics() -> None:
             "INSERT INTO schema_migration"
             "(key, version, sequence, operation, object_name, payload, notes, "
             " checksum, status, applied_at, applied_by) "
-            "VALUES ('9999_from_the_future', '1.9.0', 9999, 'exec_sql', '', "
+            "VALUES ('9999_from_the_future', '99.0.0', 9999, 'exec_sql', '', "
             "        'SELECT 1;', '', 'deadbeef', 'applied', "
-            "        '2099-01-01T00:00:00Z', 'codeintel 1.9.0')",
+            "        '2099-01-01T00:00:00Z', 'codeintel 99.0.0')",
         )
 
         runs_before = _q1_at(db, "SELECT COUNT(*) AS n FROM scan_run")["n"]
@@ -2876,9 +2876,12 @@ def test_db_path_and_version_semantics() -> None:
 
         # The unknown migration IS applied schema, so the effective version must
         # reflect it rather than under-reporting what the DB actually has.
+        # Deliberately far-future: pinned to the then-current schema version, this
+        # assertion would be satisfied by the real migrations alone as soon as the
+        # schema advanced, and would stop testing the unknown migration at all.
         effective_v = _status_field(r.stdout, "schema_version_effective").split()[0]
         _assert_eq("S4: effective version includes the unknown migration",
-            effective_v, "1.9.0")
+            effective_v, "99.0.0")
 
         r = run_ci(["scan", str(tmp)], tmp)
         _assert("S4: scan refuses to write to a future DB",
@@ -4672,6 +4675,128 @@ def test_catalogue() -> None:
             rep["results"][0]["matched_on"], ["name_exact", "signature"])
 
 
+def test_import_position() -> None:
+    print("\nBB. Import position and check-imports (roadmap step 6)")
+
+    if not _git_available():
+        _assert("BB: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        # --- BB1. THE REGRESSION: module-level imports must be RECORDED --------
+        # They were not, at all.  Only function-local imports reached the index, so
+        # the enforcing query would have run green over a table that structurally
+        # could not hold a violation — and versholn's real lint would have been
+        # deleted on the strength of that vacuous green.
+        _make_repo_with(tmp / "clean_repo", "https://github.com/t/clean.git", {
+            "mine.py":  'def helper(): pass\n',
+            "app.py":
+                'import os\n'
+                'from pathlib import Path\n'
+                'import mine\n'
+                'from . import sibling\n'
+                '\n'
+                'def worker():\n'
+                '    import httpx\n'
+                '    return httpx, Path, os, mine, sibling\n',
+        })
+        run_ci(["scan", str(tmp / "clean_repo")], home)
+        db = tmp / "clean_repo" / DB_REL
+
+        n_module = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM import_observation "
+            "WHERE import_position = 'module'")["n"]
+        _assert("BB1: module-level imports are recorded at all", n_module >= 4,
+            f"got {n_module}")
+        n_func = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM import_observation "
+            "WHERE import_position = 'function'")["n"]
+        _assert_eq("BB1: ...and function-local ones are distinguished from them",
+            n_func, 1)
+
+        # --- BB2. The MODULE is recorded, not merely the name it binds ---------
+        # symbol_observation stored `Path` and lost `pathlib` — the wrong half:
+        # you pin pathlib, not Path.
+        row = _q1_at(db,
+            "SELECT module_root, module_full, bound_name FROM import_observation "
+            "WHERE bound_name = 'Path'")
+        # Guarded rather than indexed directly: when this row is absent the cause is
+        # a real defect, and a traceback here would abort the suite and hide every
+        # check after it.
+        _assert("BB2: the from-import was recorded at all", row is not None)
+        _assert_eq("BB2: a from-import records the module it came from",
+            row["module_root"] if row else None, "pathlib")
+        _assert_eq("BB2: ...and still records the name it bound",
+            row["bound_name"] if row else None, "Path")
+
+        # --- BB3. executes_at_import is derived, and a clean repo passes -------
+        r = run_ci(["check-imports", "--db_path", str(db)], home)
+        _assert("BB3: a repo with no third-party import-time imports passes",
+            r.returncode == 0, r.stdout + r.stderr)
+        _assert("BB3: ...and says so", "PASS" in r.stdout)
+
+        r = run_ci(["check-imports", "--db_path", str(db), "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert_eq("BB3: json reports no violations", rep["violations"], [])
+        _assert("BB3: stdlib is exempt", rep["summary"]["exempt"]["stdlib"] >= 1)
+        _assert("BB3: the repo's own module is exempt as first-party",
+            rep["summary"]["exempt"]["first_party"] >= 1, rep["summary"])
+        _assert("BB3: a relative import is exempt",
+            rep["summary"]["exempt"]["relative"] >= 1, rep["summary"])
+        _assert("BB3: a function-local import is not even considered",
+            all(v["module"] != "httpx" for v in rep["violations"]))
+
+    # --- BB4. THE MUTATION GUARD: the lint must be able to go RED -------------
+    # A check that cannot fail is not a check, it is a false guarantee — and that
+    # is precisely the state this step found the system in.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        _make_repo_with(tmp / "bad_repo", "https://github.com/t/bad.git", {
+            "app.py":
+                'import os\n'
+                'import requests\n'
+                '\n'
+                'class Thing:\n'
+                '    import yaml\n'
+                '\n'
+                'def worker():\n'
+                '    import httpx\n'
+                '    return httpx\n',
+        })
+        run_ci(["scan", str(tmp / "bad_repo")], home)
+        bad_db = tmp / "bad_repo" / DB_REL
+
+        r = run_ci(["check-imports", "--db_path", str(bad_db)], home)
+        _assert("BB4: a module-level third-party import FAILS the check",
+            r.returncode != 0, r.stdout)
+        out = r.stdout + r.stderr
+        _assert("BB4: ...naming the module", "requests" in out, out)
+        _assert("BB4: ...with file and line", "app.py:2" in out, out)
+
+        # A class body executes at import time exactly as the module level does.
+        # Exempting it would let the rule be evaded by indentation.
+        _assert("BB4: a CLASS-BODY third-party import also fails", "yaml" in out, out)
+        _assert("BB4: ...and is labelled as a class body", "class body" in out, out)
+
+        # The function-local one is the whole point of the rule — it must pass.
+        _assert("BB4: a function-local third-party import is NOT a violation",
+            "httpx" not in out, out)
+
+        r = run_ci(["check-imports", "--db_path", str(bad_db), "--format", "json"],
+                   home)
+        _assert("BB4: json form also exits non-zero", r.returncode != 0)
+        payload = json.loads(r.stdout + r.stderr.replace("Error: ", "", 1))
+        mods = sorted(v["module"] for v in payload["violations"])
+        _assert_eq("BB4: both violations are reported, and only those",
+            mods, ["requests", "yaml"])
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
@@ -4706,6 +4831,7 @@ def main() -> None:
     test_collisions()
     test_annotation()
     test_catalogue()
+    test_import_position()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)
