@@ -3700,7 +3700,7 @@ def test_registry() -> None:
         _assert("V13: it is named", "orphan" in warns, warns)
 
     # ------------------------------------------------------------------
-    # V14. _workspace_repos: direct children with .git, and nothing else.
+    # V14. Workspace.local_checkouts: direct children with .git, and nothing else.
     print("\nV14. Workspace membership")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -3711,7 +3711,7 @@ def test_registry() -> None:
         (tmp / "nested" / "deep_repo" / ".git").mkdir()
         (tmp / "loose_file.txt").write_text("x", encoding="utf-8")
 
-        found = [p.name for p in ci._workspace_repos(tmp)]
+        found = [p.name for p in ci.Workspace.local_checkouts(tmp)]
         _assert_eq("V14: only direct children with .git are members",
             found, ["a_repo"])
         _assert("V14: a nested repo is NOT a member (no recursive crawl)",

@@ -4697,17 +4697,32 @@ def find(name: str, *, db_path: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# The registry — versholn's compat.json
+# The workspace — what CodeIntel knows about OTHER repositories
 #
-# compat.json already enumerates the constellation (repo URL -> pinned SHA).  It is
-# the registry; CodeIntel does not invent a second one.
+# Everything CodeIntel understands about a repo that is not the one it is standing
+# in lives in this section, and almost all of it lives on two classes: PeerRepo
+# (the facts about one repo) and Workspace (the set of them, and the queries over
+# it).  Before this, the same knowledge had three incompatible shapes — an untyped
+# dict with an optional 'error' key, a (repos, skipped) tuple, and a dict mutated
+# in place with a 'status' string — so the answer to "what do we know about a
+# repo?" depended on which function you asked.  Each new cross-repo query had to
+# re-derive it.  There is one answer now, and it is PeerRepo's field list.
 #
-# Two hard rules:
+# Three hard rules, each paid for in a real bug:
 #   1. NO NETWORK I/O.  Fetching the compat record is versholn's job (bootstrap()
 #      does it over HTTP).  CodeIntel runs offline and reads it as a LOCAL file.
 #   2. NEVER migrate another repo's database.  Opening a peer index with CodeIndexDb
 #      would apply migrations to it as a side effect of *looking* at it.  Peers are
 #      opened strictly read-only.
+#   3. EVERY cross-repo query is scoped to ONE branch per database.  v_entity_current
+#      is not branch-scoped, so a database that has seen two branches holds both, and
+#      an unscoped query reports a repo colliding with ITSELF — or drags in a name
+#      that lives only on a stale branch nobody can import.  This is the same bug
+#      validate-source had.  Use Workspace.HEAD_BRANCH_CTE.
+#
+# A repo that cannot take part in a query is REPORTED, never silently dropped: a
+# cross-repo report that quietly omits half the workspace is worse than no report,
+# because absence of a result reads as proof there is nothing to find.
 # ---------------------------------------------------------------------------
 
 # compat.json schemas whose `repos` section this reader understands.
@@ -4720,56 +4735,12 @@ COMPAT_FILE_NAME = "compat.json"
 WORKSPACE_ENV_VAR = "CODEINTEL_WORKSPACE"
 
 
-def _resolve_workspace_root(workspace: str = "", target: Optional[Path] = None) -> Path:
-    """
-    The directory holding the sibling repo checkouts.
-
-    Order: an explicit path; then $CODEINTEL_WORKSPACE; then the parent of the
-    enclosing repo root — versholn's own sibling-directory convention (importx
-    resolves own-repo symbols the same way).
-    """
-    if workspace:
-        return Path(workspace).expanduser().resolve()
-
-    env = os.environ.get(WORKSPACE_ENV_VAR, "").strip()
-    if env:
-        return Path(env).expanduser().resolve()
-
-    anchor = Path.cwd() if target is None else target
-    anchor = (anchor if anchor.is_dir() else anchor.parent).resolve()
-    root = _find_git_root(anchor) or anchor
-    return root.parent
-
-
-def _workspace_repos(workspace_root: Path) -> List[Path]:
-    """
-    Return the git repositories in the workspace, sorted.
-
-    Membership is deliberately narrow and explicit:
-
-      * a DIRECT child of the workspace root — no recursive crawl, so a vendored
-        or nested checkout is not mistaken for a constellation member;
-      * containing a .git/ — non-repo directories (zips, scratch folders, build
-        output) are excluded silently and by construction.
-
-    This is DISCOVERY, not authorisation.  It answers "which repos are here",
-    never "which repos may I modify".  CodeIntel opens peers read-only, so it has
-    no need of the second question — that belongs to tools that mutate repos.
-
-    Being a member of the *queryable* constellation is opt-in, and the opt-in
-    marker is the index itself: a repo is queryable once it has been scanned.  No
-    extra marker file, and no second registry.
-    """
-    if not workspace_root.is_dir():
-        return []
-    try:
-        children = list(workspace_root.iterdir())
-    except OSError:
-        return []
-    return sorted(
-        p for p in children
-        if p.is_dir() and (p / ".git").exists()
-    )
+# --- The compat record, as a FILE ------------------------------------------
+#
+# These four are about reading and sanity-checking versholn's JSON file.  They
+# are deliberately NOT on Workspace: the class owns what the pins *mean* for each
+# repo, not how the file is parsed.  The test for membership of Workspace is "is
+# this about a repo?", and a JSON schema check is not.
 
 
 def _resolve_compat_path(compat_path: str = "", target: Optional[Path] = None) -> Path:
@@ -4848,299 +4819,6 @@ def _repo_name_from_url(url: str) -> str:
     return tail[:-4] if tail.endswith(".git") else tail
 
 
-def _read_peer_index(db_file: Path) -> Optional[Dict[str, Any]]:
-    """
-    Read the head of another repository's index, strictly READ-ONLY.
-
-    Never opens a peer with CodeIndexDb: that would apply migrations to someone
-    else's database as a side effect of merely looking at it.
-
-    Returns None when there is no index.  Returns a dict with 'error' when the index
-    exists but is too old to answer — an honest "cannot tell", never a guess.
-    """
-    if not db_file.exists():
-        return None
-
-    uri = f"file:{db_file.resolve().as_posix()}?mode=ro"
-    try:
-        conn = sqlite3.connect(uri, uri=True)
-    except sqlite3.Error as exc:
-        return {"error": f"cannot open index: {exc}"}
-
-    conn.row_factory = sqlite3.Row
-    try:
-        row = conn.execute(
-            "SELECT commit_sha, tree_state, extractor_version, started_at "
-            "FROM scan_run WHERE status = 'complete' "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-    except sqlite3.Error:
-        # An index predating scan-provenance (schema < 1.6.0) cannot say which commit
-        # it indexed.  Say so; do not pretend.
-        return {"error": "index predates scan provenance — rescan to record the commit"}
-    finally:
-        conn.close()
-
-    if row is None:
-        return {"error": "index has no completed scan"}
-
-    return {
-        "commit_sha": row["commit_sha"] or "",
-        "tree_state": row["tree_state"],
-        "extractor_version": row["extractor_version"],
-        "scanned_at": row["started_at"],
-    }
-
-
-def _peer_status(local, pinned_sha: str, entry: Dict[str, Any]) -> None:
-    """
-    Fill in a registry entry's index state.
-
-    Precedence: cloned -> indexed -> usable -> clean -> pinned -> in sync.  Each
-    stage is a precondition for asking the next question.
-    """
-    if local is None:
-        entry["status"] = "not cloned"
-        return
-
-    head = _read_peer_index(_db_path_for_root(local))
-    if head is None:
-        entry["status"] = "not indexed"
-        return
-    if "error" in head:
-        entry["status"] = "index unusable"
-        entry["detail"] = head["error"]
-        return
-
-    entry["indexed"] = True
-    entry["indexed_sha"] = head["commit_sha"]
-    entry["tree_state"] = head["tree_state"]
-
-    if not head["commit_sha"]:
-        entry["status"] = "index has no commit"
-    elif head["tree_state"] != "clean":
-        entry["status"] = "index is dirty"
-        entry["detail"] = "scanned from a modified tree; not reproducible"
-    elif not pinned_sha:
-        entry["status"] = "not pinned"
-        entry["detail"] = "indexed, but absent from the compat record"
-    elif head["commit_sha"] == pinned_sha:
-        entry["status"] = "in sync"
-    else:
-        entry["status"] = "index is off-pin"
-        entry["detail"] = (
-            f"indexed {head['commit_sha'][:12]}, compat pins {pinned_sha[:12]}"
-        )
-
-
-def registry(
-    *, compat_path: str = "", workspace: str = "", format: str = "text"
-) -> str:
-    """Show the repo constellation from versholn's compat.json, and its index state.
-
-    Enumerates the git repos in the workspace, identifies each by its CANONICAL
-    REMOTE URL, and joins them to the compat record — which keys repos by URL for
-    exactly this reason.  For each repo: is it cloned, is it indexed, and does that
-    index sit at the PINNED commit?
-
-    This is the join between the two tools: versholn owns WHICH code, CodeIntel owns
-    WHAT IS IN IT, and compat.json is the key.
-
-    Repos present locally but absent from the compat record are shown too, as
-    'not pinned'.  Cross-repo queries must see the whole workspace, not only what a
-    deployment happens to pin.
-
-    Reads the compat record as a local file and never fetches it.
-    """
-    if format not in ("text", "json"):
-        raise CommandError("format must be text or json")
-
-    compat_file = _resolve_compat_path(compat_path)
-    compat = _load_compat(compat_file)
-    warnings = _compat_warnings(compat)
-
-    ws_root = _resolve_workspace_root(workspace)
-
-    # Identify every local repo by its REMOTE URL, never by its directory name.
-    # The previous version guessed the directory from the URL, so a repo cloned
-    # under a different name was invisible, and a local repo absent from compat was
-    # never seen at all.  The URL is the identity (VERSHOLN.md:322); a directory
-    # name is not.
-    local_by_url: Dict[str, Path] = {}
-    duplicates: List[str] = []
-    no_remote: List[str] = []
-
-    for repo_path in _workspace_repos(ws_root):
-        url = _get_remote_url(repo_path)
-        if not url:
-            no_remote.append(repo_path.name)
-            continue
-        if url in local_by_url:
-            duplicates.append(
-                f"{url} -> {local_by_url[url].name}, {repo_path.name}"
-            )
-            continue
-        local_by_url[url] = repo_path
-
-    for d in duplicates:
-        warnings.append(f"two local checkouts share one identity: {d}")
-    if no_remote:
-        warnings.append(
-            f"{len(no_remote)} local repo(s) have no remote and cannot be joined "
-            f"to compat: {', '.join(sorted(no_remote))}"
-        )
-
-    pinned_by_url: Dict[str, Dict[str, Any]] = {}
-    for url, meta in (compat.get("repos") or {}).items():
-        canonical = _normalise_remote_url(url) or url
-        pinned_by_url[canonical] = meta if isinstance(meta, dict) else {}
-
-    entries: List[Dict[str, Any]] = []
-    for url in sorted(set(pinned_by_url) | set(local_by_url)):
-        meta = pinned_by_url.get(url)
-        local = local_by_url.get(url)
-        pinned_sha = (meta or {}).get("sha", "")
-
-        entry: Dict[str, Any] = {
-            "name": local.name if local else _repo_name_from_url(url),
-            "url": url,
-            "pinned": meta is not None,
-            "pinned_sha": pinned_sha,
-            "private": bool((meta or {}).get("private")),
-            "local_path": str(local) if local else "",
-            "cloned": local is not None,
-            "indexed": False,
-            "indexed_sha": "",
-            "tree_state": "",
-            "status": "",
-            "detail": "",
-        }
-        _peer_status(local, pinned_sha, entry)
-        entries.append(entry)
-
-    report = {
-        "compat_path": str(compat_file),
-        "workspace": str(ws_root),
-        "schema": compat.get("schema"),
-        "promoted_at": compat.get("promoted_at"),
-        "warnings": warnings,
-        "repos": entries,
-        "summary": {
-            "total":       len(entries),
-            "in_sync":     sum(1 for e in entries if e["status"] == "in sync"),
-            "off_pin":     sum(1 for e in entries if e["status"] == "index is off-pin"),
-            "not_indexed": sum(1 for e in entries if e["status"] == "not indexed"),
-            "not_cloned":  sum(1 for e in entries if e["status"] == "not cloned"),
-            "not_pinned":  sum(1 for e in entries if e["status"] == "not pinned"),
-        },
-    }
-
-    if format == "json":
-        return json.dumps(report, indent=2, default=str)
-
-    out: List[str] = [
-        f"compat    : {compat_file}",
-        f"workspace : {ws_root}",
-        f"schema    : {report['schema']}   promoted: {report['promoted_at'] or '-'}",
-        f"repos     : {len(entries)}",
-    ]
-    for w in warnings:
-        out.append(f"WARNING   : {w}")
-    out.append("")
-    out.append(f"  {'REPO':<24} {'PINNED':<10} {'INDEXED':<10} STATUS")
-    for e in entries:
-        pinned = e["pinned_sha"][:8] if e["pinned_sha"] else "-"
-        indexed = e["indexed_sha"][:8] if e["indexed_sha"] else "-"
-        out.append(f"  {e['name']:<24} {pinned:<10} {indexed:<10} {e['status']}")
-        if e["detail"]:
-            out.append(f"  {'':<24} {'':<10} {'':<10}   {e['detail']}")
-
-    s = report["summary"]
-    out.append("")
-    out.append(
-        f"  {s['in_sync']} in sync, {s['off_pin']} off-pin, "
-        f"{s['not_indexed']} not indexed, {s['not_cloned']} not cloned, "
-        f"{s['not_pinned']} not pinned"
-    )
-    return "\n".join(out)
-
-
-# ---------------------------------------------------------------------------
-# Cross-repo queries
-#
-# The first command that reads more than one repository's index.  It reads peers
-# through CodeIntelDbUnionConnection — read-only, one DB opened per query — and
-# never through CodeIndexDb, which would migrate someone else's database as a
-# side effect of looking at it.
-#
-# Every cross-repo query must scope each database to ONE branch.  v_entity_current
-# is not branch-scoped: a database that has seen two branches (or historical test
-# data) holds both, so an unscoped query reports a repo colliding with ITSELF.
-# The branch scoped to is the one the head scan indexed — the same branch
-# `registry` reports on, so the two commands can never disagree.
-# ---------------------------------------------------------------------------
-
-# Scope a peer database to the branch its most recent completed scan indexed.
-_HEAD_BRANCH_CTE = """
-WITH head AS (
-    SELECT branch_id FROM scan_run
-    WHERE status = 'complete'
-    ORDER BY id DESC LIMIT 1
-)
-"""
-
-
-def _collision_repos(ws_root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """
-    The workspace repos that can take part in a cross-repo query, and why the
-    others cannot.
-
-    A repo qualifies only if it has a readable index with a completed scan.  An
-    unindexed or unusable peer is REPORTED, never silently dropped: a collision
-    report that quietly omits half the workspace is worse than no report, because
-    absence of a collision reads as proof there isn't one.
-
-    Repos with no remote are still included.  Identity-by-URL is what joins an
-    index to compat.json, but shadowing is a property of the local flat sys.path:
-    a repo nobody has published still shadows the repo next to it.
-    """
-    repos: List[Dict[str, Any]] = []
-    skipped: List[str] = []
-    seen_url: Dict[str, str] = {}
-
-    for root in _workspace_repos(ws_root):
-        url = _get_remote_url(root)
-        if url and url in seen_url:
-            skipped.append(
-                f"{root.name}: same identity as {seen_url[url]} ({url}) — "
-                f"two checkouts of one repo cannot collide with each other"
-            )
-            continue
-
-        db_file = _db_path_for_root(root)
-        head = _read_peer_index(db_file)
-        if head is None:
-            skipped.append(f"{root.name}: not indexed — run `codeintel scan {root}`")
-            continue
-        if "error" in head:
-            skipped.append(f"{root.name}: {head['error']}")
-            continue
-
-        if url:
-            seen_url[url] = root.name
-        repos.append(
-            {
-                "name":       root.name,
-                "root":       str(root),
-                "db_path":    str(db_file),
-                "url":        url,
-                "tree_state": head["tree_state"],
-            }
-        )
-
-    return repos, skipped
-
-
 def _top_level_names(files: List[str]) -> Dict[str, str]:
     """
     Map each importable top-level name a repo contributes to sys.path, to how it
@@ -5157,6 +4835,9 @@ def _top_level_names(files: List[str]) -> Dict[str, str]:
     difference between one repo's code being unreachable and two repos' code
     being interleaved.  Reporting both as "collision" without saying which would
     tell an agent that something is wrong but not what would happen.
+
+    Module-level because it is about Python's import semantics, not about any
+    particular repo.
     """
     names: Dict[str, str] = {}
     for path in files:
@@ -5173,194 +4854,756 @@ def _top_level_names(files: List[str]) -> Dict[str, str]:
     return names
 
 
-def collisions(
-    *, workspace: str = "", kind: str = "all", format: str = "text"
-) -> str:
-    """Show names defined in more than one repo — what shadows what on a flat sys.path.
-
-    versholn prepends every repo root to sys.path, so the repos share ONE top-level
-    namespace.  Two repos with a top-level `utils.py` do not conflict loudly; the
-    first on the path silently wins and the second's code is never imported.  This
-    command is the only way to see that before it bites.
-
-    Two kinds of collision, which answer different questions:
-
-      module     a top-level importable name (module, package, or namespace package)
-                 claimed by more than one repo.  This is the one that SHADOWS.
-      qualified  the same qualified_name defined in more than one repo.  Usually a
-                 consequence of a module collision; on its own it means an agent
-                 asking `find` for a bare name gets more than one true answer.
-
-    Scans the whole workspace, not only what compat.json pins: a repo that is merely
-    present still sits on sys.path.  Unindexed repos are listed as skipped, never
-    silently ignored.
+class PeerRepo:
     """
-    if kind not in ("all", "module", "qualified"):
-        raise CommandError("kind must be all, module, or qualified")
-    if format not in ("text", "json"):
-        raise CommandError("format must be text or json")
+    Everything CodeIntel knows about ONE repository in the workspace.
 
-    ws_root = _resolve_workspace_root(workspace)
-    repos, skipped = _collision_repos(ws_root)
+    The attributes set in __init__ are FACTS: each is read from exactly one place
+    and stored raw.  Everything a caller wants to *conclude* — is it queryable, is
+    it reproducible, what should the registry table say — is a derived property
+    computed from those facts, never a second stored copy that can drift out of
+    step with them.
 
-    warnings: List[str] = list(skipped)
-    for r in repos:
-        if r["tree_state"] != "clean":
-            warnings.append(
-                f"{r['name']}: indexed from a modified tree — its names may not "
-                f"match its committed code"
+    That split is the whole point.  `status` in particular used to be a stored
+    string assembled by a function that mutated a dict in place; it is now a pure
+    function of six facts, so a new caller can ask a *different* question of the
+    same facts without inventing a parallel vocabulary.
+
+    Two shapes must both be representable, because the two universes differ:
+
+        root is None    a repo the compat record pins but nobody has cloned
+        url is ""       a local checkout with no origin.  Invisible to compat —
+                        identity-by-URL is what joins an index to the pin record —
+                        but still on sys.path, so it still shadows its neighbours.
+                        Cross-repo *shadowing* queries must include it; anything
+                        that reasons about pins cannot.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        root: Optional[Path] = None,
+        url: str = "",
+        *,
+        compat_consulted: bool = False,
+    ) -> None:
+        # Identity and location
+        self.name = name
+        self.root = root
+        self.url = url
+
+        # The pin record.  `in_compat` is not the same question as "is pinned_sha
+        # non-empty" — a repo can be listed with no sha — and neither is
+        # meaningful unless compat was actually read, which is what
+        # compat_consulted records.  Collapsing these three into one field is how
+        # the predecessor ended up overloading the empty string.
+        self.compat_consulted = compat_consulted
+        self.in_compat = False
+        self.pinned_sha = ""
+        self.private = False
+
+        # The index, as read strictly read-only from the peer's own database.
+        self.indexed = False
+        self.indexed_sha = ""
+        self.tree_state = ""
+        self.extractor_version = ""
+        self.scanned_at = ""
+        self.index_error = ""
+
+        # Why this repo cannot take part in a cross-repo query, if it cannot.
+        # Always a sentence a human can act on, never a bare flag.
+        self.skip_reason = ""
+
+    # --- Derived: what the facts add up to ---------------------------------
+
+    @property
+    def cloned(self) -> bool:
+        """Is there a checkout on disk at all?"""
+        return self.root is not None
+
+    @property
+    def db_path(self) -> Optional[Path]:
+        """Where this repo's index lives, if the repo is cloned."""
+        return None if self.root is None else _db_path_for_root(self.root)
+
+    @property
+    def is_queryable(self) -> bool:
+        """
+        May a cross-repo query read this repo's index?
+
+        The floor, and deliberately low: cloned, indexed, and readable.  Being a
+        member of the queryable constellation is opt-in and the opt-in marker is
+        the index itself — a repo is queryable once it has been scanned.  No extra
+        marker file, and no second registry.
+
+        Note what is NOT required.  A repo with no remote, absent from compat, or
+        scanned from a dirty tree is still queryable.  Widening a result set is
+        free; narrowing it is a claim that needs a reason, and none of those three
+        facts stops the code being *there*.  Callers that need more ask for more —
+        `is_reproducible` for anything that must be re-derivable from a commit.
+        """
+        return self.cloned and self.indexed and not self.index_error
+
+    @property
+    def is_reproducible(self) -> bool:
+        """
+        Can this index be reproduced from a commit anyone else can fetch?
+
+        Requires a clean tree AND a known commit: an index scanned from a modified
+        working tree describes code that exists on one machine only.
+        """
+        return self.is_queryable and self.tree_state == "clean" and bool(self.indexed_sha)
+
+    @property
+    def is_pinned(self) -> bool:
+        """Does the compat record pin this repo to a commit?"""
+        return self.compat_consulted and self.in_compat and bool(self.pinned_sha)
+
+    @property
+    def status(self) -> str:
+        """
+        One line naming the least advanced rung this repo failed to reach.
+
+        Precedence: cloned -> indexed -> usable -> has commit -> clean ->
+        has remote -> pinned -> in sync.  Each stage is a precondition for asking
+        the next question, so the FIRST failure is the informative one; reporting a
+        repo as 'off-pin' when it was never cloned would be true and useless.
+
+        Note where 'no remote' sits.  Having an origin is NOT a precondition for
+        being indexed — a local-only repo indexes perfectly well, and its code is
+        as real as anyone's.  The URL is a precondition only for the PIN questions,
+        because identity-by-URL is what joins an index to the compat record.  Order
+        it any earlier and a dirty local-only index reports as 'no remote', hiding
+        the thing the operator can actually act on.
+        """
+        if not self.cloned:
+            return "not cloned"
+        if not self.indexed:
+            return "not indexed"
+        if self.index_error:
+            return "index unusable"
+        if not self.indexed_sha:
+            return "index has no commit"
+        if self.tree_state != "clean":
+            return "index is dirty"
+        if not self.url:
+            return "no remote"
+        if not self.compat_consulted:
+            return "indexed"
+        if not self.in_compat or not self.pinned_sha:
+            return "not pinned"
+        if self.indexed_sha == self.pinned_sha:
+            return "in sync"
+        return "index is off-pin"
+
+    @property
+    def detail(self) -> str:
+        """The remedy or explanation for `status`, or '' when it speaks for itself."""
+        status = self.status
+        if status == "no remote":
+            return "local only; cannot be joined to the compat record"
+        if status == "index unusable":
+            return self.index_error
+        if status == "index is dirty":
+            return "scanned from a modified tree; not reproducible"
+        if status == "not pinned":
+            return "indexed, but absent from the compat record"
+        if status == "index is off-pin":
+            return (
+                f"indexed {self.indexed_sha[:12]}, compat pins {self.pinned_sha[:12]}"
+            )
+        return ""
+
+    # --- Serialisation ------------------------------------------------------
+
+    def as_dict(self) -> Dict[str, Any]:
+        """
+        The agent-facing record: raw facts first, conclusions alongside them.
+
+        Both are published deliberately.  An agent that trusts our precedence
+        chain reads `status`; one that wants to apply its own policy reads the
+        facts and ignores it.  Publishing only the verdict would force every
+        consumer to accept our judgement.
+        """
+        return {
+            "name":              self.name,
+            "url":               self.url,
+            "local_path":        str(self.root) if self.root else "",
+            "cloned":            self.cloned,
+            "in_compat":         self.in_compat,
+            "pinned_sha":        self.pinned_sha,
+            "private":           self.private,
+            "indexed":           self.indexed,
+            "indexed_sha":       self.indexed_sha,
+            "tree_state":        self.tree_state,
+            "extractor_version": self.extractor_version,
+            "scanned_at":        self.scanned_at,
+            "queryable":         self.is_queryable,
+            "reproducible":      self.is_reproducible,
+            "pinned":            self.is_pinned,
+            "status":            self.status,
+            "detail":            self.detail,
+        }
+
+    def union_entry(self) -> Dict[str, Any]:
+        """This repo in the shape CodeIntelDbUnionConnection expects."""
+        return {
+            "name":    self.name,
+            "root":    str(self.root) if self.root else "",
+            "db_path": str(self.db_path) if self.db_path else "",
+        }
+
+    def __repr__(self) -> str:  # pragma: no cover - diagnostic only
+        return f"<PeerRepo {self.name} {self.status}>"
+
+
+class Workspace:
+    """
+    The sibling repo checkouts, and what may be trusted about each.
+
+    This is the single place that answers "what other repositories are there, what
+    do we know about them, and may we query them?".  Cross-repo commands are thin
+    staticmethods on this class rather than free functions, so that the answer and
+    the questions asked of it cannot drift apart into separate corners of the file.
+
+    Published commands are @staticmethod, not @classmethod, for a concrete reason:
+    PublishedCommandRegistry.from_mapping dedupes callables by id() to pair a
+    command with its aliases, and every access to a classmethod builds a fresh
+    bound-method object with a different id.  A classmethod in PUBLISHED_COMMANDS
+    would silently register each alias as a separate command.  staticmethod
+    attribute access returns the same underlying function every time, so aliasing
+    works unchanged.  `discover` is a real classmethod because it is never in the
+    mapping.
+    """
+
+    # Scope a peer database to the branch its most recent completed scan indexed.
+    # Prepended to every cross-repo query — see rule 3 in the section header.  The
+    # branch scoped to is the one the head scan indexed, which is the same branch
+    # the registry reports on, so two cross-repo commands can never disagree about
+    # what a peer contains.
+    HEAD_BRANCH_CTE = """
+WITH head AS (
+    SELECT branch_id FROM scan_run
+    WHERE status = 'complete'
+    ORDER BY id DESC LIMIT 1
+)
+"""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.repos: List[PeerRepo] = []
+        self.warnings: List[str] = []
+        self.compat_path: Optional[Path] = None
+        self.compat_schema: Any = None
+        self.compat_promoted_at: Any = None
+
+    # --- Discovery ----------------------------------------------------------
+
+    @staticmethod
+    def resolve_root(workspace: str = "", target: Optional[Path] = None) -> Path:
+        """
+        The directory holding the sibling repo checkouts.
+
+        Order: an explicit path; then $CODEINTEL_WORKSPACE; then the parent of the
+        enclosing repo root — versholn's own sibling-directory convention (importx
+        resolves own-repo symbols the same way).
+        """
+        if workspace:
+            return Path(workspace).expanduser().resolve()
+
+        env = os.environ.get(WORKSPACE_ENV_VAR, "").strip()
+        if env:
+            return Path(env).expanduser().resolve()
+
+        anchor = Path.cwd() if target is None else target
+        anchor = (anchor if anchor.is_dir() else anchor.parent).resolve()
+        root = _find_git_root(anchor) or anchor
+        return root.parent
+
+    @staticmethod
+    def local_checkouts(root: Path) -> List[Path]:
+        """
+        The git repositories in the workspace, sorted.
+
+        Membership is deliberately narrow and explicit:
+
+          * a DIRECT child of the workspace root — no recursive crawl, so a vendored
+            or nested checkout is not mistaken for a constellation member;
+          * containing a .git/ — non-repo directories (zips, scratch folders, build
+            output) are excluded silently and by construction.
+
+        This is DISCOVERY, not authorisation.  It answers "which repos are here",
+        never "which repos may I modify".  CodeIntel opens peers read-only, so it
+        has no need of the second question — that belongs to tools that mutate repos.
+        """
+        if not root.is_dir():
+            return []
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            return []
+        return sorted(p for p in children if p.is_dir() and (p / ".git").exists())
+
+    @staticmethod
+    def read_index_head(db_file: Optional[Path]) -> Optional[Dict[str, Any]]:
+        """
+        Read the head of another repository's index, strictly READ-ONLY.
+
+        Never opens a peer with CodeIndexDb: that would apply migrations to someone
+        else's database as a side effect of merely looking at it.
+
+        Returns None when there is no index.  Returns a dict with 'error' when the
+        index exists but is too old to answer — an honest "cannot tell", never a guess.
+        """
+        if db_file is None or not db_file.exists():
+            return None
+
+        uri = f"file:{db_file.resolve().as_posix()}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True)
+        except sqlite3.Error as exc:
+            return {"error": f"cannot open index: {exc}"}
+
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT commit_sha, tree_state, extractor_version, started_at "
+                "FROM scan_run WHERE status = 'complete' "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        except sqlite3.Error:
+            # An index predating scan-provenance (schema < 1.6.0) cannot say which
+            # commit it indexed.  Say so; do not pretend.
+            return {"error": "index predates scan provenance — rescan to record the commit"}
+        finally:
+            conn.close()
+
+        if row is None:
+            return {"error": "index has no completed scan"}
+
+        return {
+            "commit_sha":        row["commit_sha"] or "",
+            "tree_state":        row["tree_state"],
+            "extractor_version": row["extractor_version"],
+            "scanned_at":        row["started_at"],
+        }
+
+    @classmethod
+    def discover(
+        cls,
+        workspace: str = "",
+        compat_path: Optional[str] = None,
+    ) -> "Workspace":
+        """
+        Enumerate the workspace and read what can be read about each repo.
+
+        `compat_path` is tri-state on purpose:
+
+            None    do not consult the compat record at all.  Queries about what
+                    code EXISTS (shadowing, search) must not fail merely because
+                    versholn's pin record is missing — it has no bearing on them.
+            ""      resolve the record from the conventional location and read it.
+            "path"  read that record.
+
+        Two checkouts sharing one remote URL are ONE repo: the second is skipped
+        with a reason, never silently merged, and never allowed to collide with
+        the first.  Repos with no remote are kept — identity-by-URL is what joins
+        an index to the pin record, but a repo nobody has published still sits on
+        sys.path next to its neighbours.
+        """
+        ws_root = cls.resolve_root(workspace)
+        ws = cls(ws_root)
+        consulted = compat_path is not None
+
+        by_url: Dict[str, PeerRepo] = {}
+
+        for path in cls.local_checkouts(ws_root):
+            url = _get_remote_url(path)
+            if url and url in by_url:
+                ws.warnings.append(
+                    f"two local checkouts share one identity: {url} -> "
+                    f"{by_url[url].name}, {path.name}"
+                )
+                skipped = PeerRepo(path.name, path, url, compat_consulted=consulted)
+                skipped.skip_reason = (
+                    f"{path.name}: same identity as {by_url[url].name} ({url}) — "
+                    f"two checkouts of one repo cannot collide with each other"
+                )
+                ws.repos.append(skipped)
+                continue
+
+            repo = PeerRepo(path.name, path, url, compat_consulted=consulted)
+            head = cls.read_index_head(repo.db_path)
+            if head is None:
+                repo.skip_reason = (
+                    f"{path.name}: not indexed — run `codeintel scan {path}`"
+                )
+            elif "error" in head:
+                repo.index_error = head["error"]
+                repo.skip_reason = f"{path.name}: {head['error']}"
+            else:
+                repo.indexed = True
+                repo.indexed_sha = head["commit_sha"]
+                repo.tree_state = head["tree_state"]
+                repo.extractor_version = head["extractor_version"]
+                repo.scanned_at = head["scanned_at"]
+
+            if url:
+                by_url[url] = repo
+            ws.repos.append(repo)
+
+        if consulted:
+            ws._apply_compat(compat_path or "", by_url)
+
+        ws.repos.sort(key=lambda r: (r.name.lower(), r.url))
+        return ws
+
+    def _apply_compat(self, compat_path: str, by_url: Dict[str, PeerRepo]) -> None:
+        """
+        Join the discovered checkouts to versholn's pin record, by URL.
+
+        The URL is the identity, never the directory name: a repo cloned under a
+        different name would otherwise be invisible, and a local repo absent from
+        compat would never be seen at all.  Repos pinned but not cloned are added
+        as PeerRepos with no root — they are part of the constellation even though
+        nothing local represents them.
+        """
+        compat_file = _resolve_compat_path(compat_path)
+        compat = _load_compat(compat_file)
+
+        self.compat_path = compat_file
+        self.compat_schema = compat.get("schema")
+        self.compat_promoted_at = compat.get("promoted_at")
+        self.warnings.extend(_compat_warnings(compat))
+
+        for raw_url, meta in (compat.get("repos") or {}).items():
+            url = _normalise_remote_url(raw_url) or raw_url
+            meta = meta if isinstance(meta, dict) else {}
+
+            repo = by_url.get(url)
+            if repo is None:
+                repo = PeerRepo(_repo_name_from_url(url), None, url,
+                                compat_consulted=True)
+                repo.skip_reason = f"{repo.name}: not cloned"
+                self.repos.append(repo)
+
+            repo.in_compat = True
+            repo.pinned_sha = meta.get("sha", "") or ""
+            repo.private = bool(meta.get("private"))
+
+        no_remote = [r.name for r in self.repos if r.cloned and not r.url]
+        if no_remote:
+            self.warnings.append(
+                f"{len(no_remote)} local repo(s) have no remote and cannot be joined "
+                f"to compat: {', '.join(sorted(no_remote))}"
             )
 
-    report: Dict[str, Any] = {
-        "workspace":     str(ws_root),
-        "repos":         [r["name"] for r in repos],
-        "skipped":       skipped,
-        "warnings":      warnings,
-        "module":        [],
-        "qualified":     [],
-        "summary":       {"repos": len(repos), "skipped": len(skipped),
-                          "module": 0, "shadowing": 0, "qualified": 0},
-    }
+    # --- Views over the discovered repos ------------------------------------
 
-    if len(repos) < 2:
-        report["summary"]["note"] = "fewer than two indexed repos — nothing to compare"
+    def queryable(self) -> List[PeerRepo]:
+        """The repos a cross-repo query may read.  See PeerRepo.is_queryable."""
+        return [r for r in self.repos if r.is_queryable and not r.skip_reason]
+
+    def skipped(self) -> List[PeerRepo]:
+        """The repos that cannot be queried, each carrying why."""
+        return [r for r in self.repos if r.skip_reason]
+
+    def skip_reasons(self) -> List[str]:
+        """Why each excluded repo was excluded — reported, never silently dropped."""
+        return [r.skip_reason for r in self.skipped()]
+
+    def dirty_warnings(self) -> List[str]:
+        """
+        Queryable repos whose index came from a modified tree.
+
+        Included in results but flagged: their names may not match their committed
+        code, so an agent acting on them cannot assume anyone else sees the same thing.
+        """
+        return [
+            f"{r.name}: indexed from a modified tree — its names may not match "
+            f"its committed code"
+            for r in self.queryable()
+            if r.tree_state and r.tree_state != "clean"
+        ]
+
+    def connect(self) -> CodeIntelDbUnionConnection:
+        """A read-only union connection over exactly the queryable repos."""
+        return CodeIntelDbUnionConnection([r.union_entry() for r in self.queryable()])
+
+    # --- Published commands -------------------------------------------------
+    #
+    # Thin by design: resolve the workspace, ask it a question, format the answer.
+    # Anything that is genuinely about a repo belongs on PeerRepo or Workspace;
+    # anything about how a particular report reads belongs here.
+
+    @staticmethod
+    def registry(
+        *, compat_path: str = "", workspace: str = "", format: str = "text"
+    ) -> str:
+        """Show the repo constellation from versholn's compat.json, and its index state.
+
+        Enumerates the git repos in the workspace, identifies each by its CANONICAL
+        REMOTE URL, and joins them to the compat record — which keys repos by URL for
+        exactly this reason.  For each repo: is it cloned, is it indexed, and does that
+        index sit at the PINNED commit?
+
+        This is the join between the two tools: versholn owns WHICH code, CodeIntel owns
+        WHAT IS IN IT, and compat.json is the key.
+
+        Repos present locally but absent from the compat record are shown too, as
+        'not pinned'.  Cross-repo queries must see the whole workspace, not only what
+        a deployment happens to pin.
+
+        A local repo with NO remote is reported in the warnings rather than the table.
+        This is not the same as dropping it: the table's columns are the URL join, so
+        a row with no URL has nothing to say in them.  Queries about what code EXISTS
+        — `collisions`, `catalogue` — do include it, because a repo nobody published
+        still sits on sys.path.  Workspace holds every repo; each command picks the
+        universe its question is about.
+
+        Reads the compat record as a local file and never fetches it.
+        """
+        if format not in ("text", "json"):
+            raise CommandError("format must be text or json")
+
+        ws = Workspace.discover(workspace, compat_path)
+        entries = [r.as_dict() for r in ws.repos if r.url]
+        statuses = [e["status"] for e in entries]
+
+        report: Dict[str, Any] = {
+            "compat_path": str(ws.compat_path) if ws.compat_path else "",
+            "workspace":   str(ws.root),
+            "schema":      ws.compat_schema,
+            "promoted_at": ws.compat_promoted_at,
+            "warnings":    ws.warnings,
+            "repos":       entries,
+            "summary": {
+                "total":       len(entries),
+                "in_sync":     statuses.count("in sync"),
+                "off_pin":     statuses.count("index is off-pin"),
+                "not_indexed": statuses.count("not indexed"),
+                "not_cloned":  statuses.count("not cloned"),
+                "not_pinned":  statuses.count("not pinned"),
+                "no_remote":   statuses.count("no remote"),
+            },
+        }
+
         if format == "json":
             return json.dumps(report, indent=2, default=str)
-        lines = [f"workspace : {ws_root}", ""]
-        lines.append(
-            f"Only {len(repos)} indexed repo(s) in the workspace — nothing to compare."
+
+        out: List[str] = [
+            f"compat    : {report['compat_path']}",
+            f"workspace : {ws.root}",
+            f"schema    : {report['schema']}   promoted: {report['promoted_at'] or '-'}",
+            f"repos     : {len(entries)}",
+        ]
+        for w in ws.warnings:
+            out.append(f"WARNING   : {w}")
+        out.append("")
+        out.append(f"  {'REPO':<24} {'PINNED':<10} {'INDEXED':<10} STATUS")
+        for e in entries:
+            pinned = e["pinned_sha"][:8] if e["pinned_sha"] else "-"
+            indexed = e["indexed_sha"][:8] if e["indexed_sha"] else "-"
+            out.append(f"  {e['name']:<24} {pinned:<10} {indexed:<10} {e['status']}")
+            if e["detail"]:
+                out.append(f"  {'':<24} {'':<10} {'':<10}   {e['detail']}")
+
+        s = report["summary"]
+        out.append("")
+        out.append(
+            f"  {s['in_sync']} in sync, {s['off_pin']} off-pin, "
+            f"{s['not_indexed']} not indexed, {s['not_cloned']} not cloned, "
+            f"{s['not_pinned']} not pinned"
         )
-        for s in skipped:
-            lines.append(f"  skipped : {s}")
-        return "\n".join(lines)
+        return "\n".join(out)
 
-    conn = CodeIntelDbUnionConnection(repos)
-    try:
-        if kind in ("all", "module"):
-            rows = conn.query(
-                _HEAD_BRANCH_CTE
-                + "SELECT :__repo_name AS repo, sf.file_path AS file_path "
-                  "FROM source_file sf "
-                  "WHERE sf.branch_id = (SELECT branch_id FROM head) "
-                  "AND sf.language = 'python'"
-            )
-            files_by_repo: Dict[str, List[str]] = {}
-            for row in rows:
-                files_by_repo.setdefault(row["repo"], []).append(row["file_path"])
+    @staticmethod
+    def collisions(
+        *, workspace: str = "", kind: str = "all", format: str = "text"
+    ) -> str:
+        """Show names defined in more than one repo — what shadows what on a flat sys.path.
 
-            claims: Dict[str, Dict[str, str]] = {}
-            for repo_name, files in files_by_repo.items():
-                for name, how in _top_level_names(files).items():
-                    claims.setdefault(name, {})[repo_name] = how
+        versholn prepends every repo root to sys.path, so the repos share ONE top-level
+        namespace.  Two repos with a top-level `utils.py` do not conflict loudly; the
+        first on the path silently wins and the second's code is never imported.  This
+        command is the only way to see that before it bites.
 
-            for name in sorted(claims):
-                by_repo = claims[name]
-                if len(by_repo) < 2:
-                    continue
-                # A name shadows unless EVERY claimant contributes it as a namespace
-                # package; those merge rather than displace one another.
-                shadows = any(how != "namespace" for how in by_repo.values())
-                report["module"].append(
-                    {
-                        "name":    name,
-                        "shadows": shadows,
-                        "repos":   [
-                            {"repo": r, "kind": by_repo[r]} for r in sorted(by_repo)
-                        ],
-                    }
-                )
+        Two kinds of collision, which answer different questions:
 
-        if kind in ("all", "qualified"):
-            rows = conn.query(
-                _HEAD_BRANCH_CTE
-                + "SELECT :__repo_name AS repo, v.qualified_name, v.entity_type, "
-                  "v.file_path, v.start_line "
-                  "FROM v_entity_current v "
-                  "WHERE v.branch_id = (SELECT branch_id FROM head) "
-                  "AND v.file_path IS NOT NULL"
-            )
-            by_qname: Dict[str, List[Dict[str, Any]]] = {}
-            for row in rows:
-                by_qname.setdefault(row["qualified_name"], []).append(row)
+          module     a top-level importable name (module, package, or namespace package)
+                     claimed by more than one repo.  This is the one that SHADOWS.
+          qualified  the same qualified_name defined in more than one repo.  Usually a
+                     consequence of a module collision; on its own it means an agent
+                     asking `find` for a bare name gets more than one true answer.
 
-            for qname in sorted(by_qname):
-                sites = by_qname[qname]
-                if len({s["repo"] for s in sites}) < 2:
-                    continue
-                report["qualified"].append(
-                    {
-                        "qualified_name": qname,
-                        "sites": [
-                            {
-                                "repo":        s["repo"],
-                                "entity_type": s["entity_type"],
-                                "file_path":   s["file_path"],
-                                "start_line":  s["start_line"],
-                            }
-                            for s in sorted(
-                                sites,
-                                key=lambda s: (s["repo"], s["file_path"], s["start_line"] or 0),
-                            )
-                        ],
-                    }
-                )
-    finally:
-        conn.close()
+        Scans the whole workspace, not only what compat.json pins: a repo that is merely
+        present still sits on sys.path.  The compat record is not read at all — a missing
+        pin record has no bearing on what shadows what.  Unindexed repos are listed as
+        skipped, never silently ignored.
+        """
+        if kind not in ("all", "module", "qualified"):
+            raise CommandError("kind must be all, module, or qualified")
+        if format not in ("text", "json"):
+            raise CommandError("format must be text or json")
 
-    report["summary"].update(
-        {
-            "module":    len(report["module"]),
-            "shadowing": sum(1 for c in report["module"] if c["shadows"]),
-            "qualified": len(report["qualified"]),
+        ws = Workspace.discover(workspace)
+        repos = ws.queryable()
+        skipped = ws.skip_reasons()
+        warnings = skipped + ws.dirty_warnings()
+
+        report: Dict[str, Any] = {
+            "workspace":  str(ws.root),
+            "repos":      [r.name for r in repos],
+            "skipped":    skipped,
+            "warnings":   warnings,
+            "module":     [],
+            "qualified":  [],
+            "summary":    {"repos": len(repos), "skipped": len(skipped),
+                           "module": 0, "shadowing": 0, "qualified": 0},
         }
-    )
 
-    if format == "json":
-        return json.dumps(report, indent=2, default=str)
+        if len(repos) < 2:
+            report["summary"]["note"] = (
+                "fewer than two indexed repos — nothing to compare"
+            )
+            if format == "json":
+                return json.dumps(report, indent=2, default=str)
+            lines = [f"workspace : {ws.root}", ""]
+            lines.append(
+                f"Only {len(repos)} indexed repo(s) in the workspace — nothing to compare."
+            )
+            for s in skipped:
+                lines.append(f"  skipped : {s}")
+            return "\n".join(lines)
 
-    out: List[str] = [
-        f"workspace : {ws_root}",
-        f"repos     : {len(repos)} indexed ({', '.join(r['name'] for r in repos)})",
-    ]
-    for w in warnings:
-        out.append(f"WARNING   : {w}")
+        conn = ws.connect()
+        try:
+            if kind in ("all", "module"):
+                rows = conn.query(
+                    Workspace.HEAD_BRANCH_CTE
+                    + "SELECT :__repo_name AS repo, sf.file_path AS file_path "
+                      "FROM source_file sf "
+                      "WHERE sf.branch_id = (SELECT branch_id FROM head) "
+                      "AND sf.language = 'python'"
+                )
+                files_by_repo: Dict[str, List[str]] = {}
+                for row in rows:
+                    files_by_repo.setdefault(row["repo"], []).append(row["file_path"])
 
-    if kind in ("all", "module"):
-        out.append("")
-        out.append("TOP-LEVEL NAMES CLAIMED BY MORE THAN ONE REPO")
-        out.append("  (every repo root is on sys.path — for a module or package,")
-        out.append("   the first repo on the path wins and the rest are unreachable)")
-        out.append("")
-        if not report["module"]:
-            out.append("  none")
-        else:
-            for c in report["module"]:
-                effect = "SHADOWS" if c["shadows"] else "merges"
-                kinds = ", ".join(f"{r['repo']} ({r['kind']})" for r in c["repos"])
-                out.append(f"  {c['name']:<24} {effect:<8} {kinds}")
+                claims: Dict[str, Dict[str, str]] = {}
+                for repo_name, files in files_by_repo.items():
+                    for nm, how in _top_level_names(files).items():
+                        claims.setdefault(nm, {})[repo_name] = how
 
-    if kind in ("all", "qualified"):
-        out.append("")
-        out.append("QUALIFIED NAMES DEFINED IN MORE THAN ONE REPO")
-        out.append("")
-        if not report["qualified"]:
-            out.append("  none")
-        else:
-            for c in report["qualified"]:
-                out.append(f"  {c['qualified_name']}")
-                for s in c["sites"]:
-                    line = f":{s['start_line']}" if s["start_line"] is not None else ""
-                    out.append(
-                        f"      [{s['entity_type']}] {s['repo']}/{s['file_path']}{line}"
+                for nm in sorted(claims):
+                    by_repo = claims[nm]
+                    if len(by_repo) < 2:
+                        continue
+                    # A name shadows unless EVERY claimant contributes it as a
+                    # namespace package; those merge rather than displace one another.
+                    shadows = any(how != "namespace" for how in by_repo.values())
+                    report["module"].append(
+                        {
+                            "name":    nm,
+                            "shadows": shadows,
+                            "repos":   [
+                                {"repo": r, "kind": by_repo[r]} for r in sorted(by_repo)
+                            ],
+                        }
                     )
 
-    s = report["summary"]
-    out.append("")
-    out.append(
-        f"  {s['module']} top-level collision(s), {s['shadowing']} shadowing; "
-        f"{s['qualified']} qualified-name collision(s)"
-    )
-    return "\n".join(out)
+            if kind in ("all", "qualified"):
+                rows = conn.query(
+                    Workspace.HEAD_BRANCH_CTE
+                    + "SELECT :__repo_name AS repo, v.qualified_name, v.entity_type, "
+                      "v.file_path, v.start_line "
+                      "FROM v_entity_current v "
+                      "WHERE v.branch_id = (SELECT branch_id FROM head) "
+                      "AND v.file_path IS NOT NULL"
+                )
+                by_qname: Dict[str, List[Dict[str, Any]]] = {}
+                for row in rows:
+                    by_qname.setdefault(row["qualified_name"], []).append(row)
+
+                for qname in sorted(by_qname):
+                    sites = by_qname[qname]
+                    if len({s["repo"] for s in sites}) < 2:
+                        continue
+                    report["qualified"].append(
+                        {
+                            "qualified_name": qname,
+                            "sites": [
+                                {
+                                    "repo":        s["repo"],
+                                    "entity_type": s["entity_type"],
+                                    "file_path":   s["file_path"],
+                                    "start_line":  s["start_line"],
+                                }
+                                for s in sorted(
+                                    sites,
+                                    key=lambda s: (s["repo"], s["file_path"],
+                                                   s["start_line"] or 0),
+                                )
+                            ],
+                        }
+                    )
+        finally:
+            conn.close()
+
+        report["summary"].update(
+            {
+                "module":    len(report["module"]),
+                "shadowing": sum(1 for c in report["module"] if c["shadows"]),
+                "qualified": len(report["qualified"]),
+            }
+        )
+
+        if format == "json":
+            return json.dumps(report, indent=2, default=str)
+
+        out: List[str] = [
+            f"workspace : {ws.root}",
+            f"repos     : {len(repos)} indexed ({', '.join(r.name for r in repos)})",
+        ]
+        for w in warnings:
+            out.append(f"WARNING   : {w}")
+
+        if kind in ("all", "module"):
+            out.append("")
+            out.append("TOP-LEVEL NAMES CLAIMED BY MORE THAN ONE REPO")
+            out.append("  (every repo root is on sys.path — for a module or package,")
+            out.append("   the first repo on the path wins and the rest are unreachable)")
+            out.append("")
+            if not report["module"]:
+                out.append("  none")
+            else:
+                for c in report["module"]:
+                    effect = "SHADOWS" if c["shadows"] else "merges"
+                    kinds = ", ".join(f"{r['repo']} ({r['kind']})" for r in c["repos"])
+                    out.append(f"  {c['name']:<24} {effect:<8} {kinds}")
+
+        if kind in ("all", "qualified"):
+            out.append("")
+            out.append("QUALIFIED NAMES DEFINED IN MORE THAN ONE REPO")
+            out.append("")
+            if not report["qualified"]:
+                out.append("  none")
+            else:
+                for c in report["qualified"]:
+                    out.append(f"  {c['qualified_name']}")
+                    for s in c["sites"]:
+                        line = f":{s['start_line']}" if s["start_line"] is not None else ""
+                        out.append(
+                            f"      [{s['entity_type']}] {s['repo']}/{s['file_path']}{line}"
+                        )
+
+        s = report["summary"]
+        out.append("")
+        out.append(
+            f"  {s['module']} top-level collision(s), {s['shadowing']} shadowing; "
+            f"{s['qualified']} qualified-name collision(s)"
+        )
+        return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -7330,8 +7573,12 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "map_repo":                 map_repo,
     "validate-source":          validate_source,
     "validate_source":          validate_source,
-    "registry":                 registry,
-    "collisions":               collisions,
+    # Cross-repo commands are staticmethods on Workspace, so that what CodeIntel
+    # knows about other repos and the questions asked of it stay together.
+    # staticmethod, not classmethod: from_mapping pairs aliases by id(), and each
+    # access to a classmethod builds a fresh bound method with a different id.
+    "registry":                 Workspace.registry,
+    "collisions":               Workspace.collisions,
     "annotate":                 annotate,
     # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
     # problem of approving the management functions before any TextCallable is
