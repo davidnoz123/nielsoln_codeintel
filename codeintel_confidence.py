@@ -4638,6 +4638,39 @@ def test_catalogue() -> None:
         _assert("AA10: ...never silently — the true match count is published",
             rep["summary"]["matched"] > rep["summary"]["returned"])
 
+        # --- AA11. A catalogue is searched in WORDS, not one literal blob ------
+        # The first cut matched the whole query as a single substring, so a
+        # perfectly reasonable "read the config" could never match anything.  An
+        # agent searching a catalogue types a phrase.
+        r = run_ci(["catalogue", "zz9 backoff", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert_eq("AA11: the query is split into terms", rep["terms"],
+            ["zz9", "backoff"])
+        found = {h["qualified_name"] for h in rep["results"]}
+        _assert("AA11: terms may match in DIFFERENT fields — name AND docstring",
+            "helpers.zz9" in found, sorted(found))
+        zz9 = [h for h in rep["results"] if h["qualified_name"] == "helpers.zz9"][0]
+        _assert("AA11: ...and both contributing fields are reported",
+            {"docstring"} <= set(zz9["matched_on"]) and
+            any(m.startswith("name") for m in zz9["matched_on"]), zz9["matched_on"])
+
+        # AND, not OR: every term must appear, or the result is not a match.
+        r = run_ci(["catalogue", "zz9 nosuchwordanywhere", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert_eq("AA11: every term must appear — one missing term means no hit",
+            rep["results"], [])
+
+        # A single-term query must score exactly as it did before tokenising.
+        r = run_ci(["catalogue", "retry_with_backoff", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        # Its docstring ("Call fn again after an exponential delay") does not
+        # contain the term, so signature and name are the only fields that match.
+        _assert_eq("AA11: a one-word query is unchanged by tokenising",
+            rep["results"][0]["matched_on"], ["name_exact", "signature"])
+
 
 def main() -> None:
     print("=" * 60)

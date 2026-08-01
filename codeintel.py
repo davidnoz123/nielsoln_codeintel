@@ -5757,10 +5757,16 @@ WITH head AS (
 
         by_name = {r.name: r for r in repos}
         needle = query.strip()
-        lowered = needle.lower()
+        # A catalogue is searched in words, not as one literal blob.  Every term
+        # must appear SOMEWHERE in the entity (AND), but they may land in different
+        # fields — "read config" matches a function named `read_settings` whose
+        # docstring mentions the config file.  A single-term query scores exactly
+        # as it did before tokenising.
+        terms = [t.lower() for t in needle.split()]
 
         report: Dict[str, Any] = {
             "query":     needle,
+            "terms":     terms,
             "workspace": str(ws.root),
             "kind":      kind,
             "trust":     trust,
@@ -5795,7 +5801,18 @@ WITH head AS (
         # Pull only rows that match somewhere, then score in Python where the
         # reasons can be recorded.  The head-branch scoping is not optional — see
         # rule 3 in the section header.
-        pattern = f"%{_like_escape(needle)}%"
+        # SQL narrows to rows matching ANY term; the ALL-terms rule is enforced in
+        # Python, where the reason for each match can be recorded per field.
+        term_params = {f"q{i}": f"%{_like_escape(t)}%" for i, t in enumerate(terms)}
+        # ONE backslash: this string is the SQL text itself, not a Python literal
+        # the interpreter will unescape, and SQL's ESCAPE takes a single character.
+        esc = chr(92)
+        any_term_clause = " OR ".join(
+            f"v2.name LIKE :q{i} ESCAPE '{esc}' "
+            f"OR v2.qualified_name LIKE :q{i} ESCAPE '{esc}' "
+            f"OR t2.text_body LIKE :q{i} ESCAPE '{esc}'"
+            for i in range(len(terms))
+        )
         # An explicit list, not a LIKE pattern: '_' is a single-character wildcard
         # in LIKE, so 'python_%function' would quietly match more than it names.
         type_clause = ""
@@ -5824,12 +5841,10 @@ WITH head AS (
                   "  SELECT v2.entity_id FROM v_entity_current v2 "
                   "  LEFT JOIN entity_text t2 ON t2.entity_id = v2.entity_id "
                   "  WHERE v2.branch_id = (SELECT branch_id FROM head) "
-                  "  AND (v2.name LIKE :q ESCAPE '\\' "
-                  "       OR v2.qualified_name LIKE :q ESCAPE '\\' "
-                  "       OR t2.text_body LIKE :q ESCAPE '\\')"
+                  "  AND (" + any_term_clause + ")"
                   ") "
                   "GROUP BY v.entity_id",
-                {"q": pattern},
+                term_params,
             )
         finally:
             conn.close()
@@ -5841,19 +5856,27 @@ WITH head AS (
             signature = row["signature"] or ""
             docstring = row["docstring"] or ""
 
+            low_name, low_qname = name.lower(), qname.lower()
+            low_sig, low_doc = signature.lower(), docstring.lower()
+
+            # Every term must appear somewhere in this entity, though not
+            # necessarily all in the same field.
+            haystack = " ".join((low_name, low_qname, low_sig, low_doc))
+            if not all(t in haystack for t in terms):
+                continue
+
             matched: List[str] = []
-            low_name = name.lower()
-            if low_name == lowered:
+            if any(low_name == t for t in terms):
                 matched.append("name_exact")
-            elif low_name.startswith(lowered):
+            elif any(low_name.startswith(t) for t in terms):
                 matched.append("name_prefix")
-            elif lowered in low_name:
+            elif any(t in low_name for t in terms):
                 matched.append("name_substring")
-            if lowered in qname.lower() and not matched:
+            if not matched and any(t in low_qname for t in terms):
                 matched.append("qualified_name")
-            if lowered in signature.lower():
+            if any(t in low_sig for t in terms):
                 matched.append("signature")
-            if lowered in docstring.lower():
+            if any(t in low_doc for t in terms):
                 matched.append("docstring")
             if not matched:
                 continue
