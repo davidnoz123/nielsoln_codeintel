@@ -369,14 +369,33 @@ by dependency; detail lives in the factory doc, not duplicated here.
    hash (rides on 8); source the model-version pin from compat.json rather than
    installing unconstrained.
 10. **The catalogue** — cross-repo discovery search.  Two increments:
-    * **10a. Thin skeleton — buildable NOW, the recommended next build.**  Search over
-      names, signatures and extracted docstrings across the union (needs only the wired
-      union layer and already-indexed fields — structurally close to `collisions`).
-      High ROI on well-named code; a walking skeleton that settles the interface —
-      cross-repo query → ranked results → the trust contract an agent reads — *before*
-      generation money is spent.  Honest limit: weakest exactly where the problem is
-      hardest (a buried gem is buried *because* you don't know its name), which is what
-      10b fixes.
+    * ~~**10a. Thin skeleton**~~ — **SHIPPED.**  `codeintel catalogue <query>` searches
+      names, signatures and extracted docstrings across the union, ranked, with each
+      hit labelled by its repo's trust state.  Agents consume it under
+      `CODEINTEL_AGENT_CONTRACT.md` §15.  The interface it settles — cross-repo query
+      → ranked results → a published weight table → an explicit trust contract — is
+      what 10b reuses without rework.  Honest limit, stated in the payload itself:
+      weakest exactly where the problem is hardest (a buried gem is buried *because*
+      you don't know its name), which is what 10b fixes.
+
+      Two things worth knowing about the implementation:
+
+      * It arrived with a structural change that outlives it.  Everything CodeIntel
+        knows about *other* repos now lives on two classes, `PeerRepo` (the facts about
+        one repo) and `Workspace` (the set, the compat join, and the union connection).
+        Before, the same knowledge had three incompatible shapes — an untyped dict with
+        an optional `error` key, a `(repos, skipped)` tuple, and a dict mutated in place
+        with a `status` string — so **every new cross-repo query had to re-derive repo
+        eligibility**, which is exactly how the second one would have gone wrong.  Facts
+        are now stored raw and every conclusion (`is_queryable`, `is_reproducible`,
+        `is_pinned`, `status`) is a derived property, so a new query can ask a different
+        question of the same facts without inventing a parallel vocabulary.
+      * Cross-repo commands are `@staticmethod` on `Workspace`, **not** `@classmethod`.
+        `PublishedCommandRegistry.from_mapping` pairs a command with its aliases by
+        `id()`, and every access to a classmethod builds a fresh bound-method object
+        with a different `id` — so a classmethod in `PUBLISHED_COMMANDS` would silently
+        register each alias as a separate command.  Verified empirically before relying
+        on it.
     * **10b. Rich — the mission payoff.**  The same interface, now searching **generated
       descriptions** (step 9).  Slots in as another `text_kind`; no rework.
 11. **Export / tree-shaking** (P1) and **`similar`** (P5) — both far easier once the
@@ -401,10 +420,26 @@ Both decisions are made.
   (10b) will reuse without rework.  Labelled honestly as *not* the mission deliverable:
   it cannot find the gems whose whole problem is being unsearchable by name.
 
-**Net effect on order:** the near-term build is **10a (thin catalogue)**, not step 5.
+**Net effect on order:** the near-term build was **10a (thin catalogue)**, not step 5.
 Backup becomes a one-line operational habit.  The dependency arc 7→8→9→10b→11 is
-unchanged.  Remaining live inputs are the factory doc's Q2–Q9 (esp. Q2, who consumes
-the catalogue — which building 10a forces us to answer).
+unchanged.  **10a is now shipped**, which settles **Q2**: the catalogue's user is an
+AI agent mid-build, with a human text mode alongside.  The payload is structured,
+ranked and token-cheap, states its own limits, and labels the trust of every hit —
+so, as Q2 predicted, the agent contract stopped being documentation and became the
+product (`CODEINTEL_AGENT_CONTRACT.md` §15).  Q3 (reuse by calling vs by copying) is
+demoted from a blocker to a *filter*: copying is fine from a local-only repo, calling
+needs a remote and a pin, and both are answered from the same `PeerRepo` facts.
+
+**Next: step 7 (static call graph), with a concrete case for it.**  Running the tool
+on its own repo, `catalogue`/call observations correctly answered "who calls these
+five functions?" — but asking who depends on `collisions` returns **zero**, because
+`PUBLISHED_COMMANDS` maps `"collisions": collisions` as a *reference*, not a call, and
+the walker sees nothing.  A tree-shaker built on today's observations would delete
+every command in this CLI as dead code.  That is `FACTORY.md` §5's under-approximation
+measured from the inside, and it is why step 7 needs both the **asserted-edge layer**
+(someone declares that a dispatch table makes its values reachable) and the **run-time
+load audit** — a purely static walk cannot see a dispatch table, and dispatch tables
+are how this program works.
 
 ### Independent of the above
 

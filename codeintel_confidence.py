@@ -4455,6 +4455,190 @@ def test_annotation() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_catalogue() -> None:
+    print("\nAA. Cross-repo catalogue (roadmap 10a — thin discovery search)")
+
+    if not _git_available():
+        _assert("AA: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+
+        # repo_a: the name says what it does.  repo_b: the NAME says nothing, but
+        # the docstring does — the whole point of searching text, not just names.
+        _make_repo_with(tmp / "repo_a", "https://github.com/t/repo_a.git", {
+            "retry.py":
+                'def retry_with_backoff(fn, attempts=3):\n'
+                '    """Call fn again after an exponential delay."""\n'
+                '    return fn()\n',
+        })
+        _make_repo_with(tmp / "repo_b", "https://github.com/t/repo_b.git", {
+            "helpers.py":
+                'def zz9(fn):\n'
+                '    """Retry a callable with exponential backoff."""\n'
+                '    return fn()\n'
+                'class Widget:\n'
+                '    """A retry widget."""\n'
+                '    pass\n',
+        })
+        for name in ("repo_a", "repo_b"):
+            run_ci(["scan", str(tmp / name)], home)
+
+        r = run_ci(["catalogue", "retry_with_backoff", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        _assert("AA1: catalogue exits 0", r.returncode == 0, r.stderr.strip())
+        rep = json.loads(r.stdout)
+        hits = rep["results"]
+        _assert("AA1: the exact name is found", bool(hits))
+        _assert_eq("AA1: ...and ranks first",
+            hits[0]["qualified_name"], "retry.retry_with_backoff")
+        _assert("AA1: ...scored as an exact name match",
+            "name_exact" in hits[0]["matched_on"])
+        _assert_eq("AA1: the location is usable without reading the repo",
+            (hits[0]["repo"], hits[0]["file_path"], hits[0]["start_line"]),
+            ("repo_a", "retry.py", 1))
+
+        # --- AA2. The ranking is EXPLAINED, not just asserted -----------------
+        _assert("AA2: the weight table is published so a ranking can be checked",
+            rep["weights"]["name_exact"] > rep["weights"]["docstring"])
+        _assert("AA2: every hit records why it matched",
+            all(h["matched_on"] for h in hits))
+
+        # --- AA3. THE POINT: a badly-named function found by its docstring ----
+        r = run_ci(["catalogue", "exponential backoff", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        found = {h["qualified_name"] for h in rep["results"]}
+        _assert("AA3: a function whose NAME says nothing is found by its docstring",
+            "helpers.zz9" in found, sorted(found))
+        zz9 = [h for h in rep["results"] if h["qualified_name"] == "helpers.zz9"][0]
+        _assert_eq("AA3: ...and it is honest that only the docstring matched",
+            zz9["matched_on"], ["docstring"])
+        _assert_eq("AA3: ...from the other repo — this is a CROSS-repo query",
+            zz9["repo"], "repo_b")
+
+        # --- AA4. The honest limit is stated in the payload, not just the docs -
+        _assert("AA4: the report states what it cannot find",
+            any("badly named" in lim for lim in rep["limits"]), rep["limits"])
+        _assert("AA4: ...and that a hit is not a promise the code works",
+            any("not a claim" in lim for lim in rep["limits"]), rep["limits"])
+
+        # --- AA5. kind filters --------------------------------------------------
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--kind", "class", "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        types = {h["entity_type"] for h in rep["results"]}
+        _assert_eq("AA5: --kind class returns only classes", types, {"python_class"})
+        _assert("AA5: ...and finds the one that exists",
+            any(h["name"] == "Widget" for h in rep["results"]))
+
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--kind", "bogus"], home)
+        _assert("AA5: an unknown kind is refused", r.returncode != 0)
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--trust", "bogus"], home)
+        _assert("AA5: an unknown trust level is refused", r.returncode != 0)
+
+        # --- AA6. An unindexed repo is REPORTED, never silently dropped --------
+        # Same rule as `collisions`: an omitted repo makes "no results" read as
+        # proof there is nothing to find.
+        _make_repo_with(tmp / "repo_d", "https://github.com/t/repo_d.git",
+                        {"gold.py": 'def retry_gold(): pass\n'})
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert("AA6: the unindexed repo is named in skipped",
+            any("repo_d" in s for s in rep["skipped"]), rep["skipped"])
+        _assert("AA6: ...with the remedy",
+            any("scan" in s for s in rep["skipped"] if "repo_d" in s))
+        _assert("AA6: ...and its code is NOT claimed to have been searched",
+            all(h["repo"] != "repo_d" for h in rep["results"]))
+        run_ci(["scan", str(tmp / "repo_d")], home)
+
+        # --- AA7. THE REGRESSION: --trust reproducible must filter the QUERY ---
+        # A dirty index describes code that may exist on one machine only.  The
+        # first cut reported the narrowed repo count correctly while still
+        # returning the excluded repo's hits, because the union connection
+        # re-derived its own repo list and ignored the caller's filter.
+        (tmp / "repo_b" / "helpers.py").write_text(
+            'def zz9(fn):\n'
+            '    """Retry a callable with exponential backoff."""\n'
+            '    return fn()\n'
+            'def retry_dirty(): pass\n', encoding="utf-8")
+        run_ci(["scan", str(tmp / "repo_b")], home)      # indexed from a dirty tree
+
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert("AA7: by default the dirty repo IS searched — widening is free",
+            any(h["repo"] == "repo_b" for h in rep["results"]))
+        dirty = [h for h in rep["results"] if h["repo"] == "repo_b"]
+        _assert("AA7: ...but every hit from it is labelled not reproducible",
+            all(h["reproducible"] is False for h in dirty))
+
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--trust", "reproducible", "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert("AA7: --trust reproducible drops the dirty repo from the repo list",
+            "repo_b" not in rep["repos"], rep["repos"])
+        _assert("AA7: ...AND from the results — the filter reaches the query",
+            all(h["repo"] != "repo_b" for h in rep["results"]),
+            [h["qualified_name"] for h in rep["results"] if h["repo"] == "repo_b"])
+        _assert("AA7: ...while clean repos still answer",
+            any(h["repo"] == "repo_a" for h in rep["results"]))
+
+        # --- AA8. Branch scoping — the Y5 bug class, for this query ------------
+        # v_entity_current is not branch-scoped.  A name that lives only on a
+        # branch nobody imports must not be offered as reusable code.
+        repo_d = tmp / "repo_d"
+        head_branch = subprocess.run(
+            ["git", "-C", str(repo_d), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo_d), "checkout", "-q", "-b", "legacy"],
+                       capture_output=True)
+        (repo_d / "gold.py").write_text(
+            'def retry_only_on_legacy(): pass\n', encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_d), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo_d), "commit", "-q", "-m", "legacy"],
+                       capture_output=True)
+        run_ci(["scan", str(repo_d)], home)              # indexes legacy
+        subprocess.run(["git", "-C", str(repo_d), "checkout", "-q", head_branch],
+                       capture_output=True)
+        run_ci(["scan", str(repo_d)], home)              # head scan is the head branch
+
+        r = run_ci(["catalogue", "retry_only_on_legacy", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert_eq("AA8: a definition that exists only on a stale branch is not "
+                   "offered as reusable code",
+            [h["qualified_name"] for h in rep["results"]], [])
+
+        # --- AA9. No matches is an answer, not an error ------------------------
+        r = run_ci(["catalogue", "no_such_symbol_anywhere", "--workspace", str(tmp),
+                    "--format", "json"], home)
+        _assert("AA9: an empty result is not a failure", r.returncode == 0)
+        rep = json.loads(r.stdout)
+        _assert_eq("AA9: ...and says so plainly", rep["results"], [])
+        _assert_eq("AA9: ...with the repos it did search recorded",
+            "repo_a" in rep["repos"], True)
+
+        r = run_ci(["catalogue", "  ", "--workspace", str(tmp)], home)
+        _assert("AA9: an empty query is refused", r.returncode != 0)
+
+        # --- AA10. limit is a cap, and truncation is declared ------------------
+        r = run_ci(["catalogue", "retry", "--workspace", str(tmp),
+                    "--limit", "1", "--format", "json"], home)
+        rep = json.loads(r.stdout)
+        _assert_eq("AA10: --limit caps the results", len(rep["results"]), 1)
+        _assert("AA10: ...and the report says how many were withheld",
+            rep["summary"].get("truncated", 0) >= 1, rep["summary"])
+        _assert("AA10: ...never silently — the true match count is published",
+            rep["summary"]["matched"] > rep["summary"]["returned"])
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
@@ -4488,6 +4672,7 @@ def main() -> None:
     test_file_provenance()
     test_collisions()
     test_annotation()
+    test_catalogue()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

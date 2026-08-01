@@ -270,3 +270,39 @@ A callee changing without this body changing is not yet caught — that awaits t
 transitive behavioural hash (`CODEINTEL_VERSHOLN.md` §8, `FACTORY.md` §6).  Until
 then, treat a fresh generated description as "current as of this function's own
 text", not "current as of everything it transitively calls".
+
+## 15. The catalogue — cross-repo discovery search
+
+`codeintel catalogue <query>` searches every indexed repo in the workspace at once
+and returns ranked definitions.  This is roadmap step 10a, the **thin** version.
+
+**What a hit is.**  A definition that existed in that repo's index at the commit
+named in `repo_indexed_sha`.  That is all.  It is **not** a claim that the code
+works, is tested, is reachable, or is safe to call — CodeIntel knows none of those
+(§4 still applies in full).  Read the source before depending on anything found here.
+
+**What it searches, and therefore what it cannot find.**  Names, signatures, and
+docstrings the author wrote.  Well-named code is found well.  A function that is
+badly named *and* undocumented is invisible here no matter how good it is — which
+is precisely the buried gem the mission is about.  Step 10b closes that by searching
+generated descriptions (§14); the interface does not change.  The `limits` array in
+the JSON payload states this at the point of use, so an agent reading only the
+response still learns it.
+
+**Ranking is published, not magic.**  `weights` gives the score table and every hit
+carries `matched_on`.  An agent that disagrees with the ranking can re-rank from the
+same fields rather than guessing what the score meant.
+
+**Trust is reported per hit, and narrowing is opt-in:**
+
+- `reproducible: true` — that repo's index came from a clean tree at a known commit,
+  so anyone else fetching that commit sees the same code.
+- `reproducible: false` — indexed from a modified working tree.  The definition may
+  exist on one machine only.  Still returned by default, because widening a result
+  set is free; pass `--trust reproducible` to exclude them, which is a narrowing
+  claim and therefore explicit.
+
+**Repos that could not be searched are always reported** in `skipped`, never dropped.
+A catalogue that quietly omitted half the workspace would make "no results" read as
+proof there is nothing to find.  Likewise `summary.truncated` declares anything
+`--limit` withheld; the true count is always in `summary.matched`.

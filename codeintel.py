@@ -4911,8 +4911,13 @@ class PeerRepo:
         self.index_error = ""
 
         # Why this repo cannot take part in a cross-repo query, if it cannot.
-        # Always a sentence a human can act on, never a bare flag.
+        # `skip_reason` is always a sentence a human can act on; `skip_kind` is the
+        # coarse category, so a report can say "33 not indexed" on one line instead
+        # of thirty-three near-identical warnings that bury the actual results.
+        # Reporting every excluded repo is non-negotiable; reporting each on its own
+        # line is not.
         self.skip_reason = ""
+        self.skip_kind = ""
 
     # --- Derived: what the facts add up to ---------------------------------
 
@@ -5225,6 +5230,7 @@ WITH head AS (
                     f"{by_url[url].name}, {path.name}"
                 )
                 skipped = PeerRepo(path.name, path, url, compat_consulted=consulted)
+                skipped.skip_kind = "duplicate identity"
                 skipped.skip_reason = (
                     f"{path.name}: same identity as {by_url[url].name} ({url}) — "
                     f"two checkouts of one repo cannot collide with each other"
@@ -5235,11 +5241,13 @@ WITH head AS (
             repo = PeerRepo(path.name, path, url, compat_consulted=consulted)
             head = cls.read_index_head(repo.db_path)
             if head is None:
+                repo.skip_kind = "not indexed"
                 repo.skip_reason = (
                     f"{path.name}: not indexed — run `codeintel scan {path}`"
                 )
             elif "error" in head:
                 repo.index_error = head["error"]
+                repo.skip_kind = "index unusable"
                 repo.skip_reason = f"{path.name}: {head['error']}"
             else:
                 repo.indexed = True
@@ -5312,23 +5320,51 @@ WITH head AS (
         """Why each excluded repo was excluded — reported, never silently dropped."""
         return [r.skip_reason for r in self.skipped()]
 
-    def dirty_warnings(self) -> List[str]:
+    def skip_summary(self) -> List[str]:
         """
-        Queryable repos whose index came from a modified tree.
+        The same exclusions, one line per KIND rather than one per repo.
+
+        For human output only.  A workspace with 33 unindexed repos produced 33
+        near-identical warnings that pushed the actual results off the screen — and
+        a report nobody reads to the end is no better at surfacing an omission than
+        one that never mentioned it.  Every excluded repo is still named; the JSON
+        form keeps the full per-repo sentences.
+        """
+        by_kind: Dict[str, List[str]] = {}
+        for repo in self.skipped():
+            by_kind.setdefault(repo.skip_kind or "skipped", []).append(repo.name)
+        return [
+            f"{len(names)} repo(s) {kind}: {', '.join(sorted(names))}"
+            for kind, names in sorted(by_kind.items())
+        ]
+
+    def dirty_warnings(self, repos: Optional[List[PeerRepo]] = None) -> List[str]:
+        """
+        Repos whose index came from a modified tree.
 
         Included in results but flagged: their names may not match their committed
         code, so an agent acting on them cannot assume anyone else sees the same thing.
+
+        Takes the repo list the caller actually searched, so a command that narrowed
+        the set does not warn about a repo it already excluded.
         """
         return [
             f"{r.name}: indexed from a modified tree — its names may not match "
             f"its committed code"
-            for r in self.queryable()
+            for r in (self.queryable() if repos is None else repos)
             if r.tree_state and r.tree_state != "clean"
         ]
 
-    def connect(self) -> CodeIntelDbUnionConnection:
-        """A read-only union connection over exactly the queryable repos."""
-        return CodeIntelDbUnionConnection([r.union_entry() for r in self.queryable()])
+    def connect(self, repos: Optional[List[PeerRepo]] = None) -> CodeIntelDbUnionConnection:
+        """
+        A read-only union connection over the given repos, or all queryable ones.
+
+        Pass the narrowed list explicitly.  Re-deriving it here would silently
+        ignore a caller's filter — which is how `--trust reproducible` came to
+        report one repo searched while still returning hits from the other.
+        """
+        chosen = self.queryable() if repos is None else repos
+        return CodeIntelDbUnionConnection([r.union_entry() for r in chosen])
 
     # --- Published commands -------------------------------------------------
     #
@@ -5565,7 +5601,9 @@ WITH head AS (
             f"workspace : {ws.root}",
             f"repos     : {len(repos)} indexed ({', '.join(r.name for r in repos)})",
         ]
-        for w in warnings:
+        for w in ws.skip_summary():
+            out.append(f"not compared : {w}")
+        for w in ws.dirty_warnings():
             out.append(f"WARNING   : {w}")
 
         if kind in ("all", "module"):
@@ -5603,6 +5641,298 @@ WITH head AS (
             f"  {s['module']} top-level collision(s), {s['shadowing']} shadowing; "
             f"{s['qualified']} qualified-name collision(s)"
         )
+        return "\n".join(out)
+
+    # --- The catalogue ------------------------------------------------------
+    #
+    # Roadmap step 10a: cross-repo discovery search, the THIN version.  It reads
+    # only what the extractor already records — names, signatures, and docstrings
+    # the author wrote — so it costs nothing to run and works today.
+    #
+    # Its honest limit is worth stating plainly, because it is exactly where the
+    # mission is hardest: a buried gem is buried BECAUSE nobody knows its name, and
+    # a function that is badly named and undocumented is invisible here no matter
+    # how good it is.  Step 10b fixes that by searching generated descriptions
+    # (the entity_annotation layer, schema 1.9.0), which slot in as one more text
+    # source with no change to this interface.  The point of shipping thin first is
+    # to settle that interface — and the trust contract an agent reads — before any
+    # generation money is spent.
+
+    # How a hit is scored.  Deliberately a small, published table rather than a
+    # tuned formula: an agent that can see WHY something ranked where it did can
+    # decide whether to believe the ranking.  Scores sum across distinct fields, so
+    # a function matching its name AND its docstring outranks one matching only a
+    # docstring.
+    # What `--kind` means, spelled out.  A nested function is still a function:
+    # excluding it would hide a genuine definition on a technicality.
+    KIND_TYPES = {
+        "function": ("python_function", "python_nested_function"),
+        "method":   ("python_method",),
+        "class":    ("python_class",),
+    }
+
+    MATCH_WEIGHTS = {
+        "name_exact":      100,
+        "name_prefix":      70,
+        "name_substring":   50,
+        "qualified_name":   40,
+        "signature":        25,
+        "docstring":        20,
+    }
+
+    @staticmethod
+    def _summarise(text: str, width: int = 200) -> str:
+        """First meaningful line of a docstring, clipped.  Agents pay by the token."""
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if line:
+                return line if len(line) <= width else line[: width - 1] + "…"
+        return ""
+
+    @staticmethod
+    def _signature_line(text: str, width: int = 200) -> str:
+        """
+        The declaring line of a signature, skipping decorators.
+
+        Stored signatures deliberately include decorators — that is what makes a
+        decorator-only edit register as drift — but '@staticmethod' tells a reader
+        looking for reusable code nothing about what they would be calling.
+        """
+        lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+        for line in lines:
+            if line.startswith(("def ", "async def ", "class ")):
+                return line if len(line) <= width else line[: width - 1] + "…"
+        return Workspace._summarise(text, width)
+
+    @staticmethod
+    def catalogue(
+        query: str,
+        *,
+        workspace: str = "",
+        kind: str = "any",
+        trust: str = "any",
+        limit: int = 20,
+        format: str = "text",
+    ) -> str:
+        """Search every indexed repo for code you could reuse.
+
+        The cross-repo discovery query: one search over the whole constellation's
+        names, signatures and docstrings, ranked, with each result labelled by how
+        far its repo can be trusted.
+
+        Arguments:
+          query   substring to look for (case-insensitive)
+          kind    any | function | method | class  — filter by entity type
+          trust   any | reproducible — 'reproducible' narrows to repos whose index
+                  came from a clean tree at a known commit, i.e. results anyone else
+                  can fetch and see too.  Narrowing is opt-in on purpose: widening a
+                  result set is free, narrowing is a claim.
+          limit   maximum results (0 = no limit)
+
+        WHAT MAY BE TRUSTED.  Every hit is a definition that existed in that repo's
+        index at the commit named in `repo_indexed_sha`.  It is NOT a claim that the
+        code works, is tested, is reachable, or is safe to call — CodeIntel does not
+        know any of those.  A hit from a repo with reproducible=false was indexed
+        from a modified working tree and may exist on one machine only.  Read the
+        source before depending on anything found here.
+
+        WHAT THIS CANNOT FIND.  Only names, signatures and author-written docstrings
+        are searched.  Well-named code is found well; the buried gem whose whole
+        problem is that nobody knows what to call it is not found at all.  That is
+        roadmap step 10b's job, not a bug in this one.
+        """
+        if kind not in ("any", "function", "method", "class"):
+            raise CommandError("kind must be any, function, method, or class")
+        if trust not in ("any", "reproducible"):
+            raise CommandError("trust must be any or reproducible")
+        if format not in ("text", "json"):
+            raise CommandError("format must be text or json")
+        if not (query or "").strip():
+            raise CommandError("a search term is required")
+
+        ws = Workspace.discover(workspace)
+        repos = ws.queryable()
+        if trust == "reproducible":
+            repos = [r for r in repos if r.is_reproducible]
+
+        by_name = {r.name: r for r in repos}
+        needle = query.strip()
+        lowered = needle.lower()
+
+        report: Dict[str, Any] = {
+            "query":     needle,
+            "workspace": str(ws.root),
+            "kind":      kind,
+            "trust":     trust,
+            "repos":     [r.name for r in repos],
+            "skipped":   ws.skip_reasons(),
+            "warnings":  ws.skip_reasons() + ws.dirty_warnings(repos),
+            "weights":   dict(Workspace.MATCH_WEIGHTS),
+            "results":   [],
+            "limits": [
+                "searches names, signatures and author-written docstrings only — "
+                "code that is badly named and undocumented will not be found "
+                "(roadmap step 10b searches generated descriptions)",
+                "a hit is a definition, not a claim that the code works, is tested, "
+                "is reachable, or is safe to call",
+            ],
+            "summary": {"repos": len(repos), "skipped": len(ws.skipped()),
+                        "matched": 0, "returned": 0},
+        }
+
+        if not repos:
+            report["summary"]["note"] = (
+                "no queryable repos — scan at least one with `codeintel scan <path>`"
+            )
+            if format == "json":
+                return json.dumps(report, indent=2, default=str)
+            lines = [f"workspace : {ws.root}", "",
+                     "No queryable repos in the workspace."]
+            for s in report["skipped"]:
+                lines.append(f"  skipped : {s}")
+            return "\n".join(lines)
+
+        # Pull only rows that match somewhere, then score in Python where the
+        # reasons can be recorded.  The head-branch scoping is not optional — see
+        # rule 3 in the section header.
+        pattern = f"%{_like_escape(needle)}%"
+        # An explicit list, not a LIKE pattern: '_' is a single-character wildcard
+        # in LIKE, so 'python_%function' would quietly match more than it names.
+        type_clause = ""
+        if kind != "any":
+            types = Workspace.KIND_TYPES[kind]
+            type_clause = (
+                " AND v.entity_type IN (" + ", ".join(f"'{t}'" for t in types) + ")"
+            )
+
+        conn = ws.connect(repos)
+        try:
+            rows = conn.query(
+                Workspace.HEAD_BRANCH_CTE
+                + "SELECT :__repo_name AS repo, v.qualified_name, v.name, "
+                  "v.entity_type, v.file_path, v.start_line, v.end_line, "
+                  "MAX(CASE WHEN t.text_kind = 'signature' THEN t.text_body END) "
+                  "AS signature, "
+                  "MAX(CASE WHEN t.text_kind = 'docstring' THEN t.text_body END) "
+                  "AS docstring "
+                  "FROM v_entity_current v "
+                  "LEFT JOIN entity_text t ON t.entity_id = v.entity_id "
+                  "WHERE v.branch_id = (SELECT branch_id FROM head) "
+                  "AND v.file_path IS NOT NULL"
+                + type_clause
+                + " AND v.entity_id IN ("
+                  "  SELECT v2.entity_id FROM v_entity_current v2 "
+                  "  LEFT JOIN entity_text t2 ON t2.entity_id = v2.entity_id "
+                  "  WHERE v2.branch_id = (SELECT branch_id FROM head) "
+                  "  AND (v2.name LIKE :q ESCAPE '\\' "
+                  "       OR v2.qualified_name LIKE :q ESCAPE '\\' "
+                  "       OR t2.text_body LIKE :q ESCAPE '\\')"
+                  ") "
+                  "GROUP BY v.entity_id",
+                {"q": pattern},
+            )
+        finally:
+            conn.close()
+
+        scored: List[Dict[str, Any]] = []
+        for row in rows:
+            name = row["name"] or ""
+            qname = row["qualified_name"] or ""
+            signature = row["signature"] or ""
+            docstring = row["docstring"] or ""
+
+            matched: List[str] = []
+            low_name = name.lower()
+            if low_name == lowered:
+                matched.append("name_exact")
+            elif low_name.startswith(lowered):
+                matched.append("name_prefix")
+            elif lowered in low_name:
+                matched.append("name_substring")
+            if lowered in qname.lower() and not matched:
+                matched.append("qualified_name")
+            if lowered in signature.lower():
+                matched.append("signature")
+            if lowered in docstring.lower():
+                matched.append("docstring")
+            if not matched:
+                continue
+
+            repo = by_name.get(row["repo"])
+            scored.append(
+                {
+                    "score":             sum(Workspace.MATCH_WEIGHTS[m] for m in matched),
+                    "matched_on":        matched,
+                    "repo":              row["repo"],
+                    "qualified_name":    qname,
+                    "name":              name,
+                    "entity_type":       row["entity_type"],
+                    "file_path":         row["file_path"],
+                    "start_line":        row["start_line"],
+                    "end_line":          row["end_line"],
+                    "signature":         signature,
+                    "summary":           Workspace._summarise(docstring),
+                    "has_docstring":     bool(docstring),
+                    "repo_indexed_sha":  repo.indexed_sha if repo else "",
+                    "repo_tree_state":   repo.tree_state if repo else "",
+                    "reproducible":      bool(repo and repo.is_reproducible),
+                }
+            )
+
+        scored.sort(
+            key=lambda h: (-h["score"], h["repo"], h["qualified_name"])
+        )
+        report["summary"]["matched"] = len(scored)
+        results = scored if limit <= 0 else scored[:limit]
+        report["results"] = results
+        report["summary"]["returned"] = len(results)
+        if len(results) < len(scored):
+            report["summary"]["truncated"] = len(scored) - len(results)
+
+        if format == "json":
+            return json.dumps(report, indent=2, default=str)
+
+        out: List[str] = [
+            f"query     : {needle}",
+            f"workspace : {ws.root}",
+            f"repos     : {len(repos)} searched ({', '.join(r.name for r in repos)})",
+        ]
+        for w in ws.skip_summary():
+            out.append(f"not found : {w}")
+        for w in ws.dirty_warnings(repos):
+            out.append(f"WARNING   : {w}")
+        out.append("")
+
+        if not results:
+            out.append(f"No matches for '{needle}'.")
+            out.append("")
+            out.append("  Only names, signatures and docstrings are searched — code that")
+            out.append("  is badly named and undocumented will not be found here.")
+            return "\n".join(out)
+
+        for hit in results:
+            flag = "" if hit["reproducible"] else "  [not reproducible]"
+            out.append(
+                f"  [{hit['score']:>3}] {hit['repo']}/{hit['qualified_name']}{flag}"
+            )
+            out.append(
+                f"        {hit['entity_type']}  "
+                f"{hit['file_path']}:{hit['start_line']}-{hit['end_line']}"
+            )
+            if hit["signature"]:
+                out.append(f"        {Workspace._signature_line(hit['signature'])}")
+            if hit["summary"]:
+                out.append(f"        {hit['summary']}")
+            out.append(f"        matched on: {', '.join(hit['matched_on'])}")
+            out.append("")
+
+        s = report["summary"]
+        tail = f"  {s['matched']} match(es)"
+        if s.get("truncated"):
+            tail += f", showing {s['returned']} (--limit 0 for all)"
+        out.append(tail)
+        out.append("  A hit is a definition, not a promise: read the source before "
+                   "depending on it.")
         return "\n".join(out)
 
 
@@ -7579,6 +7909,8 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     # access to a classmethod builds a fresh bound method with a different id.
     "registry":                 Workspace.registry,
     "collisions":               Workspace.collisions,
+    "catalogue":                Workspace.catalogue,
+    "catalog":                  Workspace.catalogue,
     "annotate":                 annotate,
     # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
     # problem of approving the management functions before any TextCallable is
