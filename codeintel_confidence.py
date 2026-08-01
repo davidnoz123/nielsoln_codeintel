@@ -4797,6 +4797,155 @@ def test_import_position() -> None:
             mods, ["requests", "yaml"])
 
 
+def test_call_edges() -> None:
+    print("\nCC. Call edges and provenance (roadmap step 7)")
+
+    if not _git_available():
+        _assert("CC: git binary available", False, "git not on PATH")
+        return
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        _mkgit(tmp)
+        (tmp / "app.py").write_text(
+            'def helper(): pass\n'
+            '\n'
+            'def caller():\n'
+            '    helper()\n'
+            '    helper()\n'
+            '    len([])\n'
+            '    unknown_thing.method()\n'
+            '\n'
+            'def outer():\n'
+            '    def helper():\n'
+            '        pass\n'
+            '    helper()\n'
+            '\n'
+            'class Thing:\n'
+            '    def a(self):\n'
+            '        self.b()\n'
+            '    def b(self):\n'
+            '        pass\n'
+            '\n'
+            'HANDLERS = {"go": helper}\n',
+            encoding="utf-8",
+        )
+        run_ci(["scan", str(tmp)], tmp)
+        db = tmp / DB_REL
+
+        def edges():
+            return _qall_at(db,
+                "SELECT caller_qualified_name AS caller, callee_qualified_name AS callee, "
+                "callee_hint, provenance, resolution, widens FROM v_call_edge_current")
+
+        all_e = edges()
+        by = {(e["caller"], e["resolution"], e["callee_hint"]): e for e in all_e}
+
+        # --- CC1. A same-module call resolves, and de-duplicates ---------------
+        same = [e for e in all_e
+                if e["caller"] == "app.caller" and e["resolution"] == "same_module"]
+        _assert_eq("CC1: a same-module call resolves to the definition",
+            [e["callee"] for e in same], ["app.helper"])
+        _assert_eq("CC1: two call sites to one target are ONE edge, not two",
+            len(same), 1)
+        _assert_eq("CC1: ...and a resolved edge does not widen", same[0]["widens"], 0)
+
+        # --- CC2. A nested definition shadows the module-level name ------------
+        nested = [e for e in all_e if e["resolution"] == "nested"]
+        _assert_eq("CC2: a nested function shadows the module-level name",
+            [(e["caller"], e["callee"]) for e in nested],
+            [("app.outer", "app.outer.helper")])
+
+        # --- CC3. self.X binds to the enclosing class --------------------------
+        selfe = [e for e in all_e if e["resolution"] == "self_method"]
+        _assert_eq("CC3: self.b() binds to the method on the enclosing class",
+            [(e["caller"], e["callee"]) for e in selfe],
+            [("app.Thing.a", "app.Thing.b")])
+
+        # --- CC4. A builtin is accounted for, not silently dropped -------------
+        blt = [e for e in all_e if e["resolution"] == "builtin"]
+        _assert("CC4: a builtin call is recorded as resolved", bool(blt))
+        _assert_eq("CC4: ...with no callee, because it reaches no code in this repo",
+            blt[0]["callee"], None)
+
+        # --- CC5. What cannot be bound is UNRESOLVED, never dropped ------------
+        unres = [e for e in all_e if e["provenance"] == "unresolved"]
+        _assert("CC5: an unbindable attribute call is kept as unresolved",
+            any("unknown_thing" in (e["callee_hint"] or "") for e in unres), unres)
+        _assert("CC5: ...and every unresolved edge WIDENS the reachable set",
+            all(e["widens"] == 1 for e in unres))
+        _assert("CC5: ...keeping the call text so a human can follow it up",
+            all(e["callee_hint"] for e in unres))
+
+        # --- CC6. THE KNOWN-HARD CASE: a dispatch table is invisible -----------
+        # HANDLERS maps helper by REFERENCE, not by call.  No static walk sees it.
+        # The point is not that we find it -- we cannot -- but that the empty answer
+        # must never read as proof.  A tree-shaker believing "uncalled" here would
+        # delete live code.
+        r = run_ci(["calls", "app.helper", "--direction", "in",
+                    "--format", "json"], tmp)
+        _assert("CC6: `calls --direction in` exits 0", r.returncode == 0, r.stderr)
+        rep = json.loads(r.stdout)
+        _assert("CC6: the answer declares itself a lower bound",
+            "LOWER BOUND" in rep["contract"], rep["contract"])
+        _assert("CC6: ...and warns that dispatch tables are invisible to it",
+            "dispatch" in rep["contract"].lower())
+
+        r = run_ci(["calls", "app.Thing.b", "--direction", "in"], tmp)
+        _assert("CC6: a resolved caller IS reported",
+            "app.Thing.a" in r.stdout, r.stdout)
+
+        # An entity with no discoverable callers must not print a bare "none".
+        r = run_ci(["calls", "app.Thing.a", "--direction", "in"], tmp)
+        _assert("CC6: an EMPTY caller list says it is not evidence of being uncalled",
+            "LOWER BOUND" in r.stdout and "Do not prune" in r.stdout, r.stdout)
+
+        # --- CC7. Curated edges survive a rescan -------------------------------
+        # An asserted edge is a judgment made with the code in front of you -- the
+        # same kind of object as a curated description, and a rescan must be
+        # STRUCTURALLY incapable of destroying it.
+        helper_id = _q1_at(db,
+            "SELECT entity_id FROM v_entity_current WHERE qualified_name='app.helper'"
+        )["entity_id"]
+        dispatch_id = _q1_at(db,
+            "SELECT entity_id FROM v_entity_current WHERE qualified_name='app'"
+        )["entity_id"]
+        _exec_at(db,
+            "INSERT INTO call_edge(caller_entity_id, callee_entity_id, callee_hint,"
+            " provenance, resolution, scan_run_id, created_at, note)"
+            " VALUES (?, ?, 'HANDLERS dispatch', 'asserted', 'human', NULL,"
+            "         '2026-08-01T00:00:00Z', 'HANDLERS maps this by reference')",
+            (dispatch_id, helper_id))
+
+        before = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM call_edge WHERE provenance='asserted'")["n"]
+        _assert_eq("CC7: the asserted edge was recorded", before, 1)
+
+        run_ci(["scan", str(tmp)], tmp)          # a full rescan
+
+        after = _q1_at(db,
+            "SELECT COUNT(*) AS n FROM call_edge WHERE provenance='asserted'")["n"]
+        _assert_eq("CC7: a rescan does NOT destroy an asserted edge", after, 1)
+        kept = _q1_at(db,
+            "SELECT note FROM call_edge WHERE provenance='asserted'")
+        # Guarded: when the edge has been destroyed the row is None, and a traceback
+        # here would abort the suite and hide every check after it.
+        _assert_eq("CC7: ...and its note survives intact",
+            kept["note"] if kept else None, "HANDLERS maps this by reference")
+        _assert("CC7: ...while generated edges WERE regenerated",
+            _q1_at(db, "SELECT COUNT(*) AS n FROM call_edge "
+                       "WHERE provenance='resolved'")["n"] > 0)
+
+        # And the asserted edge now answers the question static analysis could not.
+        r = run_ci(["calls", "app.helper", "--direction", "in"], tmp)
+        _assert("CC7: the asserted edge makes the invisible caller visible",
+            "asserted" in r.stdout or "human" in r.stdout, r.stdout)
+
+        # --- CC8. Argument validation ------------------------------------------
+        r = run_ci(["calls", "app.helper", "--direction", "sideways"], tmp)
+        _assert("CC8: an unknown direction is refused", r.returncode != 0)
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
@@ -4832,6 +4981,7 @@ def main() -> None:
     test_annotation()
     test_catalogue()
     test_import_position()
+    test_call_edges()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)

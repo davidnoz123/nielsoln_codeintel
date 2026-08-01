@@ -60,7 +60,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 # This program's version.
-SCANNER_VERSION = "codeintel 1.10.0"
+SCANNER_VERSION = "codeintel 1.11.0"
 
 # The version of the *extraction behaviour* — bumped ONLY when the facts the
 # extractors produce change (the AST walk, the SQL state machine, hashing).
@@ -75,7 +75,7 @@ SCANNER_VERSION = "codeintel 1.10.0"
 #         filesystem).  This changes which entities exist in an index, so every
 #         cached fragment built by an earlier extractor must be rebuilt.  That is
 #         precisely the job this constant exists to do.
-EXTRACTOR_VERSION = "2.1.0"
+EXTRACTOR_VERSION = "2.2.0"
 
 # The version of the embedded SCHEMA_SQL below — the schema a brand-new
 # database starts from, before any migration in codeintel_migrations.tsv is
@@ -2531,6 +2531,48 @@ class CodeIndexDb:
             ),
         )
 
+    def delete_generated_call_edges(self) -> None:
+        """
+        Drop the statically-derived call edges, ready for regeneration.
+
+        **Scoped to provenance IN ('resolved', 'unresolved') and it must stay that
+        way.**  `asserted` and `inferred` edges are curated data — a judgment made
+        with the code in front of you, which no analyser can reproduce and which
+        accumulates slowly.  Widening this DELETE to all rows would make a rescan
+        silently destroy them, and the loss would be invisible until a reachability
+        answer quietly shrank.  Same protection as curated annotations.
+        """
+        self._conn.execute(
+            "DELETE FROM call_edge WHERE provenance IN ('resolved', 'unresolved')"
+        )
+
+    def insert_call_edge(
+        self,
+        caller_entity_id: int,
+        callee_entity_id: Optional[int],
+        callee_hint: str,
+        provenance: str,
+        resolution: str,
+        scan_run_id: Optional[int],
+        note: str = "",
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO call_edge"
+            "(caller_entity_id, callee_entity_id, callee_hint, provenance,"
+            " resolution, scan_run_id, created_at, note)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                caller_entity_id,
+                callee_entity_id,
+                callee_hint,
+                provenance,
+                resolution,
+                scan_run_id,
+                _utcnow(),
+                note,
+            ),
+        )
+
     def drift_event_exists(self, drift_event_id: int) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM drift_event WHERE id = ?",
@@ -4046,8 +4088,134 @@ class CodeScanner:
                         drifts_detected += 1
             db.commit()
 
+        self._rebuild_call_edges(db, scan_run_id)
+
         db.finish_scan_run(scan_run_id, files_scanned, entities_observed, drifts_detected)
         return scan_run_id, files_scanned, entities_observed, drifts_detected
+
+    # ------------------------------------------------------------------
+    # The call graph (roadmap step 7)
+    #
+    # Turns raw call SITES (call_observation: "a call to `foo` appears here") into
+    # call EDGES (call_edge: "this entity calls that entity, and here is how we
+    # know").  The distinction matters: a site is a fact about text, an edge is a
+    # claim about behaviour, and the second needs provenance the first does not.
+    #
+    # The resolver is deliberately TIMID.  Per FACTORY.md §5 the reachable set must
+    # be an OVER-approximation: where the analysis is unsure it must widen, never
+    # narrow.  So anything it cannot bind with confidence is recorded as
+    # `unresolved` — which a reachability query must treat as "could reach anything
+    # in the target module" — rather than being dropped or guessed at.  Dropping an
+    # edge is the one unrecoverable error: it silently shrinks the reachable set,
+    # and the failure has no symptom until production.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _rebuild_call_edges(db: "CodeIndexDb", scan_run_id: int) -> None:
+        """
+        Regenerate the statically-derived call edges for this repo.
+
+        **Scoped to provenance IN ('resolved', 'unresolved').**  Edges a human
+        asserted or an AI inferred are curated data — a judgment made with the code
+        in front of you that no analyser can reproduce — and this pass is
+        structurally incapable of destroying them, exactly as a regeneration pass
+        cannot overwrite a curated annotation.
+        """
+        import builtins as _builtins
+
+        db.delete_generated_call_edges()
+
+        entities = db.query(
+            "SELECT entity_id, qualified_name, entity_type FROM v_entity_current"
+        )
+        by_qname: Dict[str, Dict[str, Any]] = {}
+        module_qnames: List[str] = []
+        for row in entities:
+            by_qname[row["qualified_name"]] = {
+                "entity_id":   row["entity_id"],
+                "entity_type": row["entity_type"],
+            }
+            if row["entity_type"] == "python_module":
+                module_qnames.append(row["qualified_name"])
+        # Longest first: for `pkg` and `pkg.mod`, a caller in `pkg.mod.f` belongs to
+        # `pkg.mod`, not `pkg`.
+        module_qnames.sort(key=len, reverse=True)
+        builtin_names = frozenset(dir(_builtins))
+
+        def enclosing_module(qname: str) -> str:
+            for m in module_qnames:
+                if qname == m or qname.startswith(m + "."):
+                    return m
+            return ""
+
+        sites = db.query(
+            "SELECT co.id AS site_id, co.caller_entity_id, co.call_text, co.call_kind, "
+            "       ce.qualified_name AS caller_qualified_name, "
+            "       ce.entity_type AS caller_entity_type "
+            "FROM call_observation co "
+            "JOIN code_entity ce ON ce.id = co.caller_entity_id "
+            "WHERE ce.lifecycle_status = 'active' AND co.scan_run_id = ?",
+            (scan_run_id,),
+        )
+
+        seen: set = set()
+        for site in sites:
+            caller_id = site["caller_entity_id"]
+            caller_qname = site["caller_qualified_name"]
+            text = site["call_text"] or ""
+            kind = site["call_kind"]
+
+            callee_id: Optional[int] = None
+            resolution = ""
+
+            if kind == "self_call" and text.startswith("self."):
+                # `self.X` inside a method binds to X on the enclosing class.  Only
+                # the class the method is defined in is consulted: following an
+                # inheritance chain needs base-class resolution this pass does not
+                # do, and guessing would risk binding to the WRONG method, which
+                # narrows wrongly.  A miss stays `unresolved`, which is safe.
+                attr = text.split(".", 1)[1]
+                if site["caller_entity_type"] == "python_method":
+                    enclosing_class = caller_qname.rsplit(".", 1)[0]
+                    target = by_qname.get(f"{enclosing_class}.{attr}")
+                    if target is not None:
+                        callee_id = target["entity_id"]
+                        resolution = "self_method"
+
+            elif kind == "name_call" and text and text.isidentifier():
+                # A nested function shadows a module-level name of the same spelling,
+                # so look inside the caller first.
+                nested = by_qname.get(f"{caller_qname}.{text}")
+                if nested is not None:
+                    callee_id = nested["entity_id"]
+                    resolution = "nested"
+                else:
+                    module = enclosing_module(caller_qname)
+                    target = by_qname.get(f"{module}.{text}") if module else None
+                    if target is not None:
+                        callee_id = target["entity_id"]
+                        resolution = "same_module"
+                    elif text in builtin_names:
+                        # Fully known, and deliberately NOT an edge into this repo:
+                        # `len` reaches no code here.  Recorded as resolved with no
+                        # callee so it is visibly accounted for rather than looking
+                        # like something the resolver failed on.
+                        resolution = "builtin"
+
+            provenance = "resolved" if resolution else "unresolved"
+
+            # One edge per (caller, callee-or-hint): a function calling `helper()`
+            # eleven times is one edge in the graph, not eleven.
+            key = (caller_id, callee_id, "" if callee_id else text, provenance)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            db.insert_call_edge(
+                caller_id, callee_id, text, provenance, resolution, scan_run_id
+            )
+
+        db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -4815,6 +4983,171 @@ def find(name: str, *, db_path: str = "") -> str:
         out.append(f"[{row['entity_type']}] {row['qualified_name']}{loc}")
 
     return "\n".join(out)
+
+
+def calls(
+    name: str, *, direction: str = "out", db_path: str = "", format: str = "text"
+) -> str:
+    """Show the call edges into or out of an entity, and how each was known.
+
+    direction:
+      out   what this entity calls
+      in    what calls this entity
+
+    Every edge carries its PROVENANCE, and the answer is only as good as that:
+
+      resolved     statically bound with confidence
+      unresolved   a call was seen but could not be bound.  For an OUT query this
+                   means the callee is unknown; for an IN query it means the caller
+                   list you are reading is INCOMPLETE.
+      inferred     an AI suspects this edge
+      observed     the edge was seen to fire at run time
+      asserted     a human supplied it
+
+    **Never treat an `in` result as exhaustive.**  Only `resolved` edges can be
+    enumerated exactly; a dispatch table, a `getattr`, or a decorator produces a real
+    caller this analysis cannot see.  The reported `unresolved_sites` count is a lower
+    bound on how much is missing.  Reachability may be *widened* from this answer for
+    free; it may never be *narrowed* on the strength of it.
+    """
+    if direction not in ("out", "in"):
+        raise CommandError("direction must be out or in")
+    if format not in ("text", "json"):
+        raise CommandError("format must be text or json")
+
+    db = _open_db(require_existing=True, db_path=db_path)
+    escaped = _like_escape(name)
+    try:
+        targets = db.query(
+            "SELECT entity_id, qualified_name, entity_type FROM v_entity_current "
+            "WHERE qualified_name LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' "
+            "ORDER BY qualified_name",
+            (f"%{escaped}%", f"%{escaped}%"),
+        )
+        if not targets:
+            return f"No active entities matching '{name}'."
+
+        results: List[Dict[str, Any]] = []
+        for t in targets:
+            if direction == "out":
+                rows = db.query(
+                    "SELECT callee_qualified_name, callee_entity_type, callee_hint, "
+                    "provenance, resolution, widens FROM v_call_edge_current "
+                    "WHERE caller_qualified_name = ? "
+                    "ORDER BY provenance, callee_qualified_name, callee_hint",
+                    (t["qualified_name"],),
+                )
+                edges = [
+                    {
+                        "other":      r["callee_qualified_name"] or r["callee_hint"],
+                        "in_repo":    r["callee_qualified_name"] is not None,
+                        "provenance": r["provenance"],
+                        "resolution": r["resolution"],
+                        "widens":     bool(r["widens"]),
+                    }
+                    for r in rows
+                ]
+                unresolved = sum(1 for e in edges if e["provenance"] == "unresolved")
+            else:
+                rows = db.query(
+                    "SELECT caller_qualified_name, caller_entity_type, "
+                    "provenance, resolution, widens FROM v_call_edge_current "
+                    "WHERE callee_qualified_name = ? "
+                    "ORDER BY provenance, caller_qualified_name",
+                    (t["qualified_name"],),
+                )
+                edges = [
+                    {
+                        "other":      r["caller_qualified_name"],
+                        "in_repo":    True,
+                        "provenance": r["provenance"],
+                        "resolution": r["resolution"],
+                        "widens":     bool(r["widens"]),
+                    }
+                    for r in rows
+                ]
+                # An unresolved site whose hint spells this entity's bare name is a
+                # POSSIBLE caller.  Including it widens, which is always safe; leaving
+                # it out would let an `in` answer read as exhaustive when it is not.
+                bare = t["qualified_name"].rsplit(".", 1)[-1]
+                maybe = db.query(
+                    "SELECT DISTINCT caller_qualified_name FROM v_call_edge_current "
+                    "WHERE provenance = 'unresolved' AND callee_hint LIKE ? "
+                    "ORDER BY caller_qualified_name",
+                    (f"%{_like_escape(bare)}",),
+                )
+                known = {e["other"] for e in edges}
+                for m in maybe:
+                    if m["caller_qualified_name"] in known:
+                        continue
+                    edges.append({
+                        "other":      m["caller_qualified_name"],
+                        "in_repo":    True,
+                        "provenance": "unresolved",
+                        "resolution": "hint_match",
+                        "widens":     True,
+                    })
+                unresolved = sum(1 for e in edges if e["provenance"] == "unresolved")
+
+            results.append({
+                "entity":            t["qualified_name"],
+                "entity_type":       t["entity_type"],
+                "direction":         direction,
+                "edges":             edges,
+                "unresolved_sites":  unresolved,
+            })
+    finally:
+        db.close()
+
+    report = {
+        "query":     name,
+        "direction": direction,
+        "results":   results,
+        "contract": (
+            "resolved edges are exact; unresolved ones are not. An `in` answer is a "
+            "LOWER BOUND on callers -- dispatch tables, getattr and decorators produce "
+            "real callers this analysis cannot see. Widen from this freely; never "
+            "narrow on it."
+        ),
+    }
+    if format == "json":
+        return json.dumps(report, indent=2, default=str)
+
+    out: List[str] = []
+    for res in results:
+        arrow = "calls" if direction == "out" else "is called by"
+        out.append(f"[{res['entity_type']}] {res['entity']}  —  {arrow}:")
+        if not res["edges"]:
+            # "None found" is the most dangerous line this command can print, and it
+            # is exactly what a dispatch table produces: PUBLISHED_COMMANDS maps a
+            # command by REFERENCE, so no call site names it and a purely static walk
+            # reports it as uncalled.  A tree-shaker believing that would delete every
+            # command in this CLI.  Never let the empty answer read as proof.
+            if direction == "in":
+                out.append("    (no caller edges found — this is a LOWER BOUND, NOT")
+                out.append("     evidence that nothing calls it.  A dispatch table,")
+                out.append("     getattr, or decorator produces callers no static")
+                out.append("     analysis can see.  Do not prune on this.)")
+            else:
+                out.append("    (none found)")
+        for e in res["edges"]:
+            mark = "" if e["provenance"] == "resolved" else "  ?"
+            how = e["resolution"] or e["provenance"]
+            # Only a RESOLVED edge licenses a claim about where the callee lives.
+            # For an unresolved one the target is simply unknown -- saying "outside
+            # this repo" would assert something the resolver never established.
+            if e["provenance"] == "resolved":
+                scope = "" if e["in_repo"] else "  [outside this repo]"
+            else:
+                scope = "  [target unknown]"
+            out.append(f"    {e['other']:<52} {how}{scope}{mark}")
+        if res["unresolved_sites"]:
+            out.append(
+                f"    ...and {res['unresolved_sites']} unresolved edge(s): this list "
+                f"is a LOWER BOUND, not the whole truth."
+            )
+        out.append("")
+    return "\n".join(out).rstrip()
 
 
 # ---------------------------------------------------------------------------
@@ -8216,6 +8549,7 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     # knows about other repos and the questions asked of it stay together.
     # staticmethod, not classmethod: from_mapping pairs aliases by id(), and each
     # access to a classmethod builds a fresh bound method with a different id.
+    "calls":                    calls,
     "check-imports":            check_imports,
     "check_imports":            check_imports,
     "registry":                 Workspace.registry,

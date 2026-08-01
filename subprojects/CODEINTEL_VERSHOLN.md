@@ -348,7 +348,35 @@ The mission — a software warehouse where good buried code is findable, therefo
 reusable (`FACTORY.md` §1) — needs an arc the original roadmap did not name.  Ordered
 by dependency; detail lives in the factory doc, not duplicated here.
 
-7. **Static call graph + reachability** (`FACTORY.md` §5).  The keystone.  Enables the
+7. **Static call graph + reachability** (`FACTORY.md` §5).  The keystone.
+   **INCREMENT 1 SHIPPED** (schema 1.11.0, extractor 2.2.0).  `call_edge` turns call
+   SITES into call EDGES, each carrying **how it was known** — the five provenances of
+   §5.  `codeintel calls <name> --direction in|out` queries it.  On this repo: 793
+   resolved (357 same-module, 322 builtin, 91 self-method, 23 nested) and 1198
+   unresolved.
+
+   Three things built in from the start, each because the alternative fails silently:
+
+   * **Curated edges survive rescans.**  Regeneration is scoped to
+     `provenance IN ('resolved','unresolved')`, so `asserted` and `inferred` edges — the
+     same kind of object as a curated description — cannot be destroyed by a rescan.
+     Mutation-tested: widening that DELETE makes CC7 fail.
+   * **The empty answer never reads as proof.**  `--direction in` with no results prints
+     that it is a LOWER BOUND, not evidence of being uncalled.  This is the
+     `PUBLISHED_COMMANDS` case: a dispatch table maps commands by *reference*, so no call
+     site names them and a tree-shaker trusting "uncalled" would delete every command in
+     this CLI.
+   * **Unresolved is recorded, never dropped.**  An edge that cannot be bound keeps its
+     call text and is flagged `widens=1`.  Dropping it is the one unrecoverable error.
+
+   **Terminology clash to know about:** `call_observation.confidence='observed'` means
+   "seen in the source"; `call_edge.provenance='observed'` means "seen to FIRE at run
+   time".  Opposite ends of the trust scale, same word.
+
+   **Not yet built:** the reachability query itself (transitive closure with the
+   widening rule), the run-time load audit, and any way to *add* asserted edges from the
+   CLI — today they must be inserted directly, which is fine for a human but blocks the
+   AI edge-hunter §5 describes.  Enables the
    behavioural hash (8), the true per-path dependency footprint, test selection, and
    export (P1).  Carries the *core pattern*: **widening the reachable set is free and
    automatic; narrowing needs a gate** (`FACTORY.md` §5).  Includes the human/AI
