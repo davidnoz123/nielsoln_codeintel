@@ -119,6 +119,30 @@ because the authoritative layer is starting to fill.
 
 ---
 
+### 3a. Line endings do not affect the key — verified, and now pinned
+
+The join key claims an index is a pure function of `(repo, commit_sha,
+extractor_version)`.  git's `core.autocrlf=true` — set on this machine, and the
+Windows default — checks the **same commit** out as CRLF on Windows and LF on Linux,
+so the bytes on disk differ by platform.  If a body hash followed the bytes, two
+machines would disagree about one commit and the key would be false.
+
+**Measured: they do not differ.**  Identical CRLF and LF sources produce identical
+`body_sha256` for every entity.  The protection is layered, and unevenly:
+
+* **functions and classes** are safe structurally — their `body_text` is rebuilt with
+  `splitlines()` + `"\n".join(...)`, which discards the original endings;
+* **the module entity is not.**  It stores the raw read, so it is kept
+  platform-independent *only* by `read_text()`'s default `newline=None`, which
+  translates CRLF to LF on the way in.  That is a Python default, not a stated
+  decision.
+
+A mutation to `read_bytes().decode()` breaks exactly the module entity's hash and
+nothing else — which is how the asymmetry was found.  Harness suite **DD** pins it,
+and the reliance is commented at the module record itself.  Anyone "tidying" that
+read would otherwise break cross-machine reproducibility with no symptom on either
+machine alone.
+
 ## 4. Distribution: reconstruct, don't rebuild
 
 Goal: a fresh clone (or a container) should obtain its index by **download**, not

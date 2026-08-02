@@ -3245,6 +3245,19 @@ class PythonAstExtractor(LanguageExtractor):
                 "start_line": 1,
                 "end_line": len(lines) or 1,
                 "detection_method": "python_ast",
+                # LOAD-BEARING: `content` is the raw read, so this is the ONE body
+                # text whose line endings are not normalised by splitlines() +
+                # "\n".join() the way every nested entity's is.  Its hash is kept
+                # platform-independent solely by read_text()'s default newline=None,
+                # which translates CRLF to LF on the way in.
+                #
+                # That matters because git's core.autocrlf checks the SAME COMMIT out
+                # as CRLF on Windows and LF on Linux.  Read the bytes directly here
+                # and two machines would compute different body_sha256 values for one
+                # commit — silently falsifying the (repo, commit_sha,
+                # extractor_version) join key and the "reproducible from the commit"
+                # claim, with no symptom on either machine alone.  Harness DD covers
+                # it; a mutation to read_bytes() fails on this entity and no other.
                 "body_text": content,
                 "texts": module_texts,
                 "imports": self._import_observations(tree.body, "module"),
@@ -5191,7 +5204,91 @@ def _stdlib_module_names() -> frozenset:
     return frozenset(names)
 
 
-def check_imports(*, db_path: str = "", format: str = "text") -> str:
+def _importable_names_at(root: Path) -> set:
+    """
+    The top-level names a directory would contribute if it sat on `sys.path`.
+
+    A `.py` file contributes its stem; a directory contributes its own name, but
+    only if it actually holds Python — otherwise `docs/` and `assets/` would be
+    offered as importable modules and would exempt anything sharing their name.
+    """
+    names: set = set()
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return names
+    for child in child_list_sorted(children):
+        if child.name.startswith("."):
+            continue
+        if child.is_file() and child.suffix == ".py":
+            names.add(child.stem)
+        elif child.is_dir():
+            try:
+                if any(child.glob("*.py")):
+                    names.add(child.name)
+            except OSError:
+                continue
+    return names
+
+
+def child_list_sorted(children: List[Path]) -> List[Path]:
+    """Stable iteration order, so two runs report the same thing."""
+    return sorted(children, key=lambda p: p.name)
+
+
+def _first_party_names(
+    repo_root: Optional[Path], own_files: List[str], scope: str
+) -> Dict[str, set]:
+    """
+    What counts as first-party, under each candidate definition.
+
+    Returned per source so a report can show WHICH rule exempted a name — the
+    difference between an auditable lint and one that just returns fewer answers.
+
+      repo-root      top-level entries at the repo root.  What versholn's flat
+                     sys.path sees when it prepends a repo root, and nothing more.
+      repo           any name any directory IN the repo could contribute if that
+                     directory landed on sys.path.  Catches a sub-package like
+                     `roof_overlay_prototype/app/`, which is the repo's own code but
+                     is not a repo-root entry.
+      constellation  repo-root names of every OTHER checkout in the workspace.
+                     Catches `versholn`, which is first-party to the constellation
+                     though not to the repo importing it.
+
+    Widening this set NARROWS the violation set, which is the dangerous direction —
+    so each scope is opt-in and reported separately rather than quietly merged.
+    """
+    sources: Dict[str, set] = {"repo-root": set(), "repo": set(), "constellation": set()}
+
+    sources["repo-root"] = set(_top_level_names(own_files))
+
+    if scope in ("repo", "all"):
+        # Any path component could be the sys.path root under versholn's flat model,
+        # so every directory on the way down, plus the module stem, is a candidate.
+        wide: set = set()
+        for path in own_files:
+            parts = path.split("/")
+            for part in parts[:-1]:
+                wide.add(part)
+            if parts[-1].endswith(".py"):
+                wide.add(parts[-1][:-3])
+        sources["repo"] = wide - sources["repo-root"]
+
+    if scope in ("constellation", "all") and repo_root is not None:
+        ws_root = Workspace.resolve_root(target=repo_root)
+        peers: set = set()
+        for peer in Workspace.local_checkouts(ws_root):
+            if peer.resolve() == repo_root.resolve():
+                continue
+            peers |= _importable_names_at(peer)
+        sources["constellation"] = peers - sources["repo-root"] - sources["repo"]
+
+    return sources
+
+
+def check_imports(
+    *, db_path: str = "", first_party: str = "repo-root", format: str = "text"
+) -> str:
     """Find third-party imports that execute at import time — the check_imports rule.
 
     versholn bans module-level third-party imports.  A dependency is only real if you
@@ -5214,8 +5311,18 @@ def check_imports(*, db_path: str = "", format: str = "text") -> str:
     """
     if format not in ("text", "json"):
         raise CommandError("format must be text or json")
+    if first_party not in ("repo-root", "repo", "constellation", "all"):
+        raise CommandError(
+            "first_party must be repo-root, repo, constellation, or all"
+        )
 
     stdlib = _stdlib_module_names()
+    resolved_db = _resolve_db_path(db_path)
+    # <root>/.codeintel/codeintel.sqlite -> <root>.  Only used to locate peer
+    # checkouts; a db_path pointing somewhere else simply yields no constellation.
+    repo_root: Optional[Path] = None
+    if resolved_db.parent.name == DB_DIR_NAME:
+        repo_root = resolved_db.parent.parent
     db = _open_db(require_existing=True, db_path=db_path)
     try:
         # Scope to the branch the head scan indexed.  An unscoped query would pick up
@@ -5234,7 +5341,8 @@ def check_imports(*, db_path: str = "", format: str = "text") -> str:
                 f"WHERE branch_id = {head} AND language = 'python'"
             )
         ]
-        first_party = set(_top_level_names(own_files))
+        fp_sources = _first_party_names(repo_root, own_files, first_party)
+        first_party_names = set().union(*fp_sources.values())
 
         rows = db.query(
             "SELECT owner_qualified_name, owner_entity_type, file_path, module_root, "
@@ -5248,6 +5356,7 @@ def check_imports(*, db_path: str = "", format: str = "text") -> str:
 
     violations: List[Dict[str, Any]] = []
     exempt = {"relative": 0, "stdlib": 0, "first_party": 0}
+    by_source: Dict[str, int] = {}
     for row in rows:
         if row["relative_level"]:
             exempt["relative"] += 1
@@ -5256,8 +5365,14 @@ def check_imports(*, db_path: str = "", format: str = "text") -> str:
         if not root or root in stdlib:
             exempt["stdlib"] += 1
             continue
-        if root in first_party:
+        if root in first_party_names:
             exempt["first_party"] += 1
+            # Record WHICH rule exempted it: a lint that just returns fewer
+            # answers is not auditable.
+            for src, names in fp_sources.items():
+                if root in names:
+                    by_source[src] = by_source.get(src, 0) + 1
+                    break
             continue
         violations.append(
             {
@@ -5277,8 +5392,10 @@ def check_imports(*, db_path: str = "", format: str = "text") -> str:
         "summary": {
             "checked":     len(rows),
             "violations":  len(violations),
-            "exempt":      exempt,
-            "first_party": sorted(first_party),
+            "exempt":         exempt,
+            "first_party_scope": first_party,
+            "exempt_by_source":  by_source,
+            "first_party":    sorted(first_party_names),
         },
     }
 

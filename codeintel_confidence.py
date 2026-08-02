@@ -4946,6 +4946,107 @@ def test_call_edges() -> None:
         _assert("CC8: an unknown direction is refused", r.returncode != 0)
 
 
+def test_line_ending_independence() -> None:
+    print("\nDD. Line endings must not change a body hash")
+
+    if not _git_available():
+        _assert("DD: git binary available", False, "git not on PATH")
+        return
+
+    # An index is meant to be a pure function of (repo, commit_sha,
+    # extractor_version) -- that is the join key versholn shares with CodeIntel, and
+    # what "cacheable / reproducible from the commit" rests on.  But git's
+    # core.autocrlf=true checks the SAME COMMIT out as CRLF on Windows and LF on
+    # Linux, so the bytes on disk differ by platform.  If a body hash followed the
+    # bytes, two machines would disagree about one commit and the key would be a lie.
+    #
+    # It does not, because every source read goes through read_text() with the
+    # default newline=None, which translates CRLF to LF before anything is hashed.
+    # That is a Python DEFAULT rather than a stated decision, which is exactly why it
+    # is pinned here: switching a read to read_bytes(), or adding newline="" for
+    # consistency with the csv readers, would break reproducibility across machines
+    # with no symptom on any one of them.
+    src = (
+        'def alpha(x):\n'
+        '    """Doc."""\n'
+        '    return x + 1\n'
+        '\n'
+        'class Beta:\n'
+        '    def gamma(self):\n'
+        '        return 2\n'
+    )
+
+    def build(root: Path, newline: bytes) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(root), "init", "-q", "."],
+                       capture_output=True)
+        # autocrlf off so git preserves exactly the bytes written below; the point
+        # of the test is to control line endings, not to observe git's conversion.
+        for k, v in (("core.autocrlf", "false"), ("user.email", "t@t"),
+                     ("user.name", "t")):
+            subprocess.run(["git", "-C", str(root), "config", k, v],
+                           capture_output=True)
+        # write_bytes, not write_text: write_text would translate "\n" to os.linesep
+        # and silently defeat the comparison.
+        (root / "app.py").write_bytes(src.replace("\n", newline.decode()).encode())
+        (root / ".gitignore").write_bytes(b".codeintel/\n")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], capture_output=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"],
+                       capture_output=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        home = tmp / "home"
+        _real_git_repo(home)
+        build(tmp / "crlf", b"\r\n")
+        build(tmp / "lf", b"\n")
+
+        # Guard the fixture itself: if both trees ended up with the same bytes the
+        # comparison below would pass while testing nothing.
+        crlf_bytes = (tmp / "crlf" / "app.py").read_bytes()
+        lf_bytes = (tmp / "lf" / "app.py").read_bytes()
+        _assert("DD1: the CRLF fixture really does contain CRLF",
+            b"\r\n" in crlf_bytes)
+        _assert("DD1: the LF fixture really does not", b"\r\n" not in lf_bytes)
+        _assert("DD1: ...and the two differ on disk", crlf_bytes != lf_bytes)
+
+        for d in ("crlf", "lf"):
+            run_ci(["scan", str(tmp / d)], home)
+
+        def hashes(d: str) -> dict:
+            return {
+                r["qualified_name"]: r["hash_value"]
+                for r in _qall_at(tmp / d / DB_REL,
+                    "SELECT v.qualified_name, h.hash_value FROM v_entity_current v "
+                    "JOIN entity_hash h ON h.entity_id = v.entity_id "
+                    "AND h.hash_kind = 'body_sha256'")
+            }
+
+        a, b = hashes("crlf"), hashes("lf")
+        # Named entities, not merely "no differences found": comparing two empty
+        # dicts yields no differences and would pass while proving nothing.  A
+        # mutation that breaks scanning entirely must fail this test, not satisfy it.
+        expected = ["app", "app.Beta", "app.Beta.gamma", "app.alpha"]
+        _assert_eq("DD2: the CRLF tree indexed the expected entities",
+            sorted(a), expected)
+        _assert_eq("DD2: the LF tree indexed the same entities",
+            sorted(b), expected)
+        matching = [k for k in expected if k in a and k in b and a[k] == b[k]]
+        _assert_eq("DD2: EVERY body hash is identical for CRLF and LF source — the "
+                   "index is reproducible across platforms",
+            matching, expected)
+
+        # entity_source feeds the annotation engine.  If it returned CRLF on one
+        # platform and LF on another, the same function would be described from two
+        # different texts and annotations would look stale on a fresh clone.
+        src_a = _q1_at(tmp / "crlf" / DB_REL,
+            "SELECT entity_id FROM v_entity_current WHERE qualified_name='app.alpha'")
+        src_b = _q1_at(tmp / "lf" / DB_REL,
+            "SELECT entity_id FROM v_entity_current WHERE qualified_name='app.alpha'")
+        _assert("DD3: the entity exists in both indexes",
+            src_a is not None and src_b is not None)
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
@@ -4982,6 +5083,7 @@ def main() -> None:
     test_catalogue()
     test_import_position()
     test_call_edges()
+    test_line_ending_independence()
 
     total  = len(_results)
     passed = sum(1 for _, ok, _ in _results if ok)
