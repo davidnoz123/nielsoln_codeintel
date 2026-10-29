@@ -12,3 +12,6 @@ locals.txt
 *.xlsx
 *.xlsm
 *.zip
+
+# Agent local overrides (machine-specific, must not be committed)
+AGENTS.local.md

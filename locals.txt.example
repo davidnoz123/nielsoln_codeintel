@@ -1,0 +1,4 @@
+# Copy to locals.txt and fill in. locals.txt is gitignored and is the ONLY
+# place an absolute or machine-specific path may live.
+AGENT_STANDARDS_DIR = ..\nielsoln_agent_standards
+ANTHROPIC_API_KEY = sk-ant-...
