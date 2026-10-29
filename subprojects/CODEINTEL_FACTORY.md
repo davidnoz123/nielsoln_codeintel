@@ -60,6 +60,35 @@ A regen that silently clobbers is data loss wearing the costume of a feature.
 The same applies to the other irreplaceable data: TextCallable approvals
 (`text_callable_review`) and drift acknowledgements.
 
+> ### EXTENDED 30 Oct 2026: a second, ORTHOGONAL axis
+>
+> This table ranks text by **who said it**.
+> A separate question is **what proves it**, and the two are perpendicular
+> rather than competing: a `curated` description can be unwitnessed, and a
+> witnessed claim has no author tier at all.
+>
+> | Tier | Witnessed by |
+> |---|---|
+> | `witnessed` | a passing assertion in the subject's own suite. The only evidence |
+> | `summarised` | a docstring. Somebody's statement |
+> | `extracted` | prose elsewhere. Somebody's statement, further from the code |
+>
+> Both axes survive the merge and neither replaces the other.
+> Flattening them into one ranked list would make nonsense of both.
+>
+> ⚠️ BUT `extracted` COLLIDES, AND THE TWO MEANINGS SIT AT
+> OPPOSITE ENDS OF THEIR RANKINGS. Here it is the MOST faithful tier,
+> docstring bytes copied, faithful by construction. In the evidence axis it
+> is the WEAKEST, a claim lifted from prose. One of the two has to be
+> renamed before a single index carries both, or a reader will take the
+> least reliable rows for the most.
+>
+> A consequence of the core pattern in section 5, worth stating because it
+> is easy to get backwards: promoting a claim to `witnessed` NARROWS the
+> caution set, so it is only ever assigned mechanically from a passing
+> assertion, never inferred and never AI-assigned. Detecting that a check
+> is VACUOUS widens, so it needs no gate.
+
 ## 4. The workflow it serves
 
 You build repo A.  You search the warehouse and find repo B already does most of what
@@ -439,6 +468,34 @@ The existence of TextCallable suggests the latter is the real target.  If so, th
 interface must be structured, ranked and token-cheap, and must state what may and may
 not be trusted — which means **the agent contract stops being documentation and
 becomes the product**.
+
+> ### RESOLVED (measured) 30 Oct 2026: an AI agent mid-build
+>
+> Measured on cold subagent trials against a repo's own contract index.
+> The agent, not the human, and the conditional above therefore fires: the
+> agent contract IS the product.
+>
+> Three figures decided it.
+> An agent's fifteen retrieval calls produced 8,197 tokens of content while
+> the agent spent 66,016, so 87% of the bill was context re-sent across
+> turns, which makes **turns** the unit of cost rather than answer size.
+> Ingested bytes fell 69%, and the share of agents that opened source fell
+> from 96% to none.
+> That last figure moved on **one sentence** of header text telling an agent
+> when it had enough and could stop, which outperformed every structural
+> change tried.
+>
+> ⚠️ The caveat, recorded because it undermines the strongest of
+> the three. "87% was re-sent context" counts GROSS tokens. Under prompt
+> caching, re-sent context is cheap and the turns-are-the-bill conclusion
+> weakens considerably. The ingested-bytes and source-reading figures hold
+> either way; the turn arithmetic needs re-measuring against BILLED tokens
+> before it is leaned on.
+>
+> What this does not answer is Q3, and the two were always linked: an agent
+> that finds a component still has to compose it. The most reproduced
+> failure in the trials was neither finding nor understanding but ORDERING,
+> where agents called a verb before its precondition.
 
 ## Q3. Reuse by calling, or reuse by copying?  — OPEN
 

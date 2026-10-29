@@ -56,6 +56,29 @@ Agents must not look an entity up by relative path alone.
 - when reasoning about control flow, imports, side effects, or behaviour
 - when CodeIntel output is ambiguous
 
+> ### SCOPED 30 Oct 2026: the fourth bullet only
+>
+> Four of these five stand untouched.
+> The fourth, "when reasoning about control flow, imports, side effects, or
+> behaviour", now holds for text in the `generated` tier and NOT for a claim
+> the subject's own suite witnesses.
+> Where a passing assertion proves a behaviour, reading the source re-derives
+> what is already proved.
+>
+> Still true in every case: before editing, when `stale` reports modified or
+> missing, when extraction failed and when the output is ambiguous.
+>
+> ⚠️ AND THIS SCOPING IS ITSELF A NARROWING, so by the core
+> pattern in FACTORY section 5 it needs a human gate rather than being
+> adopted because a measurement is attractive. Telling an agent it need not
+> read source shrinks the caution set, and the worst case is not excess
+> caution but a wrong action taken confidently. It is recorded here as
+> accepted on 30 Oct 2026 by the repo owner, and any answer that leans on it
+> must say so.
+>
+> Section 14's "read the source before relying on it" needs no scoping: it
+> was already bounded to generated descriptions when written.
+
 ## 6. Token-saving rule
 
 Use CodeIntel to **narrow** source reads, not to **eliminate** source reads
