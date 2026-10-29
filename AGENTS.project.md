@@ -42,38 +42,64 @@ entirely, with no pins, compatible with every combination forever.
 Dependency weight is per-path, so a `torch` reachable only from the vector path
 costs the default path nothing.
 
-### ⚠️ `_install_and_import` is defined HERE, not imported from versholn
+### ⚠️ PROVIDING A THIRD-PARTY PACKAGE IS BOOTSTRAP'S JOB, NOT THIS REPO'S
 
-versholn has one and it is tempting.
-Using it would be the first workspace dependency, acquired for twelve lines of
-convenience, and it would cost the cache key.
-Duplicate the twelve lines.
+An earlier draft of this file said to define `_install_and_import` here and
+duplicate versholn's twelve lines, on the grounds that importing versholn
+would cost the cache key.
+That was wrong twice, and the existing code already had it right.
 
-The two copies may legitimately diverge and neither needs to track the other:
-versholn's serves bootstrap inside the constellation and can honour `compat.json`
-pins, and this one serves one optional local path with no constellation to pin
-against.
-What this copy must never do is pretend to honour constellation pins.
+It was wrong about the cache key, which is about **extraction**.
+`anthropic` is reached on the annotate path, which cannot move
+`(repo, commit_sha, extractor_version)`, so the rule does not reach it.
 
-### ⚠️ AND IT MUST NOT AUTO-INSTALL ON A READ PATH
+And it was wrong about the phase boundary.
+`_load_installer()` is the pattern to follow: it tries to import versholn's
+installer, returns `None` when unreachable, and the caller then falls back to a
+plain import and finally to an error naming exactly how to supply the package.
+Its docstring states the principle:
 
-`AGENTS.base` describes `_install_and_import` as self-healing, and its worked
-example is `html2text`.
+> CodeIntel does NOT hunt for versholn, run pip, or touch `sys.path`: that is
+> bootstrap-layer work, and doing it here would invert the phase boundary.
+
+So the rule is **opportunistic, never required**.
+Use versholn's chokepoint if it is already importable, because it installs the
+`compat.json`-pinned version.
+Work without it.
+Never add a hard dependency, and never duplicate bootstrap machinery here to
+avoid one.
+
+### ⚠️ AND NOTHING LARGE MAY INSTALL ITSELF ON A READ PATH
+
+`AGENTS.base` describes self-healing imports, and its worked example is
+`html2text`.
 `torch` is a multi-gigabyte download.
 An agent that types a search query must not trigger one.
 
-Split by intent: a command whose whole purpose is vectors self-heals, because
-the user asked for vectors.
+Split by intent: a command whose whole purpose is vectors may install on
+demand, because the user asked for vectors.
 A read path **refuses with a named remedy** instead.
 
 ### A check, not a convention
 
-There is a sim asserting that every module-level import is stdlib and that no
-sibling repo name appears anywhere in the import set.
-It is three lines of `ast` and it defends the one property the cache model rests
-on.
-A convention nobody checks is how `import torch` sat bare in a function for
-months on a machine where torch happened to be installed.
+`test_no_workspace_dependencies` in `codeintel_confidence.py` asserts three
+things: every module-level import is stdlib or same-repo, no sibling repo is
+imported anywhere, and only declared functions import dynamically.
+
+It reports its own denominator, because with no sibling repos on disk a clean
+result would mean nothing was compared rather than nothing was found.
+
+⚠️ And it constrains **where** a dynamic import may appear rather than what it
+fetches.
+Pinning the module name needs the argument to be a literal, and the real one
+here passes a loop variable, so the first version of the check reported its
+allow-set unexercised while the import sat in plain sight.
+Chasing the argument means dataflow.
+Naming the call site needs none and gives a stronger guarantee: exactly one
+function may import dynamically, and a second one fails the check.
+
+A convention nobody checks is how a bare `import torch` sat in a function for
+months on the one machine where torch happened to be installed.
 
 ---
 

@@ -5053,11 +5053,137 @@ def test_line_ending_independence() -> None:
             src_a is not None and src_b is not None)
 
 
+def test_no_workspace_dependencies() -> None:
+    """CodeIntel imports no other repo in this workspace.
+
+    ⚠️ NOT TIDINESS, AND THE REASON IS THE CACHE KEY. An index
+    is a pure function of (repo, commit_sha, extractor_version), and that
+    triple is what every downstream answer is cached against. A sibling
+    import adds a fourth term: versholn is pinned to a SHA by compat.json,
+    so extraction behaviour could change WITHOUT extractor_version
+    changing, and every cached index would silently become wrong. That is
+    not a trade-off, it is a defect.
+
+    Reading compat.json or a glossary file is fine and is not a
+    dependency. Data in, not code in. Likewise reading a subject with
+    `ast` rather than importing it: if reading a repo made us depend on it,
+    CodeIntel would depend on all 163 repos it indexes.
+
+    ⚠️ WHAT THIS CHECK CANNOT SEE, stated because a census
+    that hides its own coverage reads as proof of absence. It walks the
+    AST, so it sees `import x` and `from x import y` exactly. It does NOT
+    know what module a dynamic import reaches for, because the argument may
+    be computed, and the one in this repo is a loop variable. So it
+    constrains WHERE dynamic imports may appear rather than what they
+    fetch: one declared function, and a second one fails. A dynamic import
+    inside an allowed function could still reach anything.
+    """
+    import ast as _ast
+    import subprocess as _sp
+    import sys as _sys
+
+    root = Path(CODEINTEL_PY).resolve().parent
+
+    # ⚠️ THE ALLOW-SET NAMES FUNCTIONS, NOT MODULES, AND
+    # THAT IS THE SECOND DESIGN. Pinning the module name needs the argument
+    # to be a literal, and the one real dynamic import here passes a LOOP
+    # VARIABLE, so the first version of this check reported the allow-set
+    # unexercised while the import sat there in plain sight. Chasing the
+    # argument means dataflow. Naming the call site needs none and gives a
+    # stronger guarantee: exactly one function in this repo may import
+    # dynamically, and a second one fails this test.
+    #
+    # `_load_installer` is allowed because it reaches versholn's installer
+    # OPPORTUNISTICALLY at annotate time, returns None when absent rather
+    # than raising, and never touches extraction, so it cannot move the
+    # join key. Adding a name here widens what the repo may reach for,
+    # which by the core pattern is a decision rather than a green test.
+    DYNAMIC_OK = {"_load_installer"}
+
+    try:
+        tracked = _sp.run(["git", "ls-files", "*.py"], cwd=root,
+                          capture_output=True, text=True,
+                          timeout=30).stdout.split()
+    except Exception:                                   # noqa: BLE001
+        tracked = []
+    if not tracked:
+        tracked = sorted(q.name for q in root.glob("*.py"))
+        _record("import census: file list", True,
+                "git ls-files unavailable, globbed instead")
+    own = {Path(f).stem for f in tracked}
+
+    top_level, everywhere, dynamic = {}, set(), set()
+    for f in tracked:
+        tree = _ast.parse((root / f).read_text(encoding="utf-8"))
+        names = []
+        for node in tree.body:
+            if isinstance(node, _ast.Import):
+                names += [a.name.split(".")[0] for a in node.names]
+            elif (isinstance(node, _ast.ImportFrom) and node.level == 0
+                  and node.module):
+                names.append(node.module.split(".")[0])
+        top_level[f] = names
+        for fn in [n for n in _ast.walk(tree)
+                   if isinstance(n, (_ast.FunctionDef,
+                                     _ast.AsyncFunctionDef))]:
+            for sub in _ast.walk(fn):
+                if (isinstance(sub, _ast.Call)
+                        and (getattr(sub.func, "attr", "") == "import_module"
+                             or getattr(sub.func, "id", "") == "__import__")):
+                    dynamic.add(fn.name)
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                everywhere |= {a.name.split(".")[0] for a in node.names}
+            elif (isinstance(node, _ast.ImportFrom) and node.level == 0
+                  and node.module):
+                everywhere.add(node.module.split(".")[0])
+
+    # ---- 1. module level is stdlib only ------------------------------
+    offenders = {f: [m for m in names
+                     if m not in _sys.stdlib_module_names and m not in own]
+                 for f, names in top_level.items()}
+    offenders = {f: m for f, m in offenders.items() if m}
+    _assert(f"every module-level import is stdlib or same-repo, across "
+            f"{len(tracked)} tracked file(s)",
+            not offenders,
+            f"non-stdlib at module level: {offenders}")
+
+    # ---- 2. no sibling repo is imported ------------------------------
+    siblings = {q.name for q in root.parent.iterdir()
+                if q.is_dir() and (q / ".git").exists() and q != root}
+    # ⚠️ REPORT THE DENOMINATOR. With no siblings on disk this
+    # check compares nothing, and "no sibling imported" would read as proof
+    # when it only means there was nothing to find.
+    _assert(f"there are sibling repos to compare against, so a clean "
+            f"result means something",
+            bool(siblings), "0 sibling repos on disk, so nothing compared")
+    imported_sibs = sorted(everywhere & siblings)
+    _assert(f"no sibling repo is imported anywhere, static, checked "
+            f"against {len(siblings)} repo(s) on disk",
+            not imported_sibs, f"imports sibling repo(s): {imported_sibs}")
+
+    # ---- 3. dynamic imports are declared, not discovered -------------
+    undeclared = sorted(dynamic - DYNAMIC_OK)
+    _assert(f"only declared functions import dynamically, {len(dynamic)} "
+            f"call site(s) found",
+            not undeclared,
+            f"undeclared dynamic importer(s): {undeclared}. An AST census "
+            f"cannot see what module these reach for, so each one widens "
+            f"this repo's reach invisibly and needs a deliberate decision "
+            f"rather than a green test")
+    _assert(f"and the allow-set is exercised rather than aspirational, so "
+            f"it is pinned to code that exists",
+            bool(dynamic & DYNAMIC_OK),
+            f"declared {sorted(DYNAMIC_OK)} but found {sorted(dynamic)}: a "
+            f"stale allow-set stops constraining anything")
+
+
 def main() -> None:
     print("=" * 60)
     print("CodeIntel confidence harness")
     print("=" * 60)
 
+    test_no_workspace_dependencies()
     test_python_line_numbers()
     test_decorator_lines_and_drift()
     test_agent_orientation_contract()
