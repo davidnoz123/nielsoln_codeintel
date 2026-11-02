@@ -54,6 +54,42 @@ sync.
 
 ### Known weeds, to be removed as CodeIntel absorbs them
 
+> ### SCOPED 2 Nov 2026: absorption reaches the OFFLINE half only
+>
+> The rule above is right and its reach was never stated. Applied to the
+> bootstrap half it contradicts the constraint two sections earlier, that
+> CodeIntel must never become a bootstrap dependency, because absorption
+> creates exactly the cycle the phase boundary forbids.
+>
+> ⚠️ WHICH IS WHY `load_repo` APPEARS IN BOTH TABLES. It is
+> not an open question about one function: it sits in the bootstrap half,
+> so its row in this table is a category error. Bootstrap needs a repo's
+> branch, SHA and dirty state to decide whether to clone or skip, and
+> CodeIntel cannot supply that to it at any price.
+>
+> **The test for every weed: is it in the bootstrap half? Then it cannot be
+> absorbed.** Audited:
+>
+> | Weed | Verdict |
+> |---|---|
+> | `check_imports` | absorbable. An offline lint that becomes a SQL query over the index |
+> | `_stdlib_modules()` | absorbable. It serves `check_imports` |
+> | `_git` / `load_repo` plumbing | **withdrawn from this table.** Bootstrap half |
+> | hand-toggled `main()` | moot. TextCallable is gone and `PUBLISHED_COMMANDS` already is a command table |
+>
+> So both repos keep their own git plumbing, deliberately. CodeIntel has a
+> full set already and does not use versholn's; they are different queries
+> over the same tool for different phases, neither may depend on the other,
+> and both are stdlib-only, so the duplication costs nothing and cannot
+> drift in a way that matters. Declining a dependency is not absorbing a
+> weed, which is the same conclusion `_install_and_import` reached.
+>
+> Measured while deciding: `load_repo` has ONE caller outside versholn and
+> `version_info()` has one. The suspicion that `load_repo` was a
+> widely-used runtime API, which would have made it obviously unabsorbable,
+> turned out to be false. It is unabsorbable for the structural reason
+> instead.
+
 | versholn | Replaced by |
 |---|---|
 | `check_imports` — re-walks every `.py` with `ast` to find module-level imports | CodeIntel import observations (it already records *function-local* imports; it needs the module-level position).  The lint becomes a SQL query. |
