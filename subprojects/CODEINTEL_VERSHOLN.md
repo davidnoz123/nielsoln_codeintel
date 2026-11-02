@@ -105,7 +105,7 @@ works it out in full.  The index now has two layers:
 | Layer | Contents | Reconstructible? |
 |---|---|---|
 | **derived cache** | everything a scan extracts: entities, locations, hashes, call/symbol observations, extracted docstrings | **yes** — rescan reproduces it bit-for-bit |
-| **system of record** | AI-generated descriptions kept deliberately *out* of source; human *corrections* to them; human/AI **asserted call edges**. TextCallable approvals were here until 2 Nov 2026; dropping them SHRANK this layer, which is the direction that makes the cache-key argument cleaner (see §6) | **no** — exists nowhere else, and no rescan or model run reproduces it |
+| **system of record** | AI-generated descriptions kept deliberately *out* of source; human *corrections* to them; human/AI **asserted call edges**. TextCallable approvals were here until 2 Nov 2026; dropping them SHRANK this layer, which is the direction that makes the cache-key argument cleaner (see §6) | **no**: it exists nowhere else, and no rescan or model run reproduces it |
 
 Wherever a decision here reasons "the DB is a derived cache, so losing it only
 costs a rescan", read that as scoped to the **first layer**.  For the second layer
