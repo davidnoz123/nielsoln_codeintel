@@ -105,7 +105,7 @@ works it out in full.  The index now has two layers:
 | Layer | Contents | Reconstructible? |
 |---|---|---|
 | **derived cache** | everything a scan extracts: entities, locations, hashes, call/symbol observations, extracted docstrings | **yes** — rescan reproduces it bit-for-bit |
-| **system of record** | AI-generated descriptions kept deliberately *out* of source; human *corrections* to them; TextCallable approvals; human/AI **asserted call edges** | **no** — exists nowhere else, and no rescan or model run reproduces it |
+| **system of record** | AI-generated descriptions kept deliberately *out* of source; human *corrections* to them; human/AI **asserted call edges**. TextCallable approvals were here until 2 Nov 2026; dropping them SHRANK this layer, which is the direction that makes the cache-key argument cleaner (see §6) | **no** — exists nowhere else, and no rescan or model run reproduces it |
 
 Wherever a decision here reasons "the DB is a derived cache, so losing it only
 costs a rescan", read that as scoped to the **first layer**.  For the second layer
@@ -214,6 +214,38 @@ have no place in it and are simply absent — that is correct, not a gap.
 ---
 
 ## 6. TextCallable, and why versholn is its first customer
+
+> ### SUPERSEDED 2 Nov 2026: the machinery is gone, the job is re-homed
+>
+> Measured before removing it: **414 candidates across 10 repos and 0
+> approvals**, 0 review rows. Built, shipped, and never exercised once.
+>
+> The thesis below was not wrong. Its three jobs were each answered better
+> elsewhere, and the zero is explained by the ordering: the registry was
+> built before anything existed to invoke it.
+>
+> | Job | Where it went |
+> |---|---|
+> | discovery | the index. It describes 131 entities against this registry's hand-approved subset, with tiers, witnesses, refusal paths and an executed example |
+> | export control | a tuple in code, reviewable in a diff. `codeintel_<repo>.py` already does exactly this, with a comment saying why it is listed rather than discovered |
+> | the approval gate | **MCP's own `readOnlyHint` and `destructiveHint`**, so the client asks the human. The gate was never the missing piece; an invoker was |
+>
+> ⚠️ AND THE ONE PART THAT SURVIVED IT WAS THE PART NOBODY
+> NAMED. `_check_signature_textish` is now
+> `check_signature_representable`: the same analysis, asking whether a
+> signature can cross a boundary, because JSON Schema admits the same
+> scalars and refuses the same shapes as command-line text. Three-valued,
+> and the third value is the point.
+>
+> What replaces the thesis: a repo marks a function `@exports(effect=...)`,
+> read statically from the AST and never executed, and codeintel CHECKS it
+> for suitability and EMITS the manifest. That keeps Q1's rule, emit and
+> never refactor, and the manifest cannot drift from the code because it is
+> derived from the index rather than hand-written.
+>
+> The hand-toggled `main()` in the table above therefore has nothing
+> replacing it yet. An ordinary command table is enough and it is what
+> PUBLISHED_COMMANDS already is.
 
 TextCallable's thesis: **any function whose signature can cross a text boundary
 is already a CLI command and an MCP tool** — no decorator, no registration, no

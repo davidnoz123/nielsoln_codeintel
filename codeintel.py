@@ -92,16 +92,6 @@ SCHEMA_BASE_VERSION = "1.3.0"
 DB_DIR_NAME = ".codeintel"
 DB_FILE_NAME = "codeintel.sqlite"
 
-# Qualified names approved during bootstrap — the minimal hard-coded seed.
-# Once bootstrapped, these functions obey the same hash-freshness rules as
-# every other approved TextCallable.
-BOOTSTRAP_TEXT_CALLABLE_QNAMES: frozenset = frozenset({
-    "codeintel.text_callable_candidates",
-    "codeintel.text_callables",
-    "codeintel.approve_text_callable",
-    "codeintel.reject_text_callable",
-    "codeintel.text_callable_help_json",
-})
 
 # ---------------------------------------------------------------------------
 # Embedded schema — v1.2.0 / v1.3.0
@@ -1348,7 +1338,7 @@ def _extract_py_header(node, lines: List[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# TextCallable signature eligibility helpers
+# Signature eligibility: can this function be published as a tool
 # ---------------------------------------------------------------------------
 
 _TEXTISH_SCALAR_NAMES: frozenset = frozenset({"str", "int", "float", "bool"})
@@ -1400,10 +1390,33 @@ def _annotation_textish(node: object) -> str:
     return "not_textish"
 
 
-def _check_signature_textish(signature_text: str) -> Tuple[str, str]:
+def check_signature_representable(signature_text: str) -> Tuple[str, str]:
     """
-    Parse the stored function signature text and classify its argument and
-    return-type compatibility for text-only invocation.
+    Classify a stored signature's arguments and return for representability.
+
+    ⚠️ THIS IS THE ONE PART OF TEXTCALLABLE THAT SURVIVED IT,
+    and it survived because it was the only part doing work nothing else
+    does. TextCallable's machinery was dropped on 2 Nov 2026 after
+    measuring 414 candidates and 0 approvals across 10 repos: discovery
+    went to the index, export control went to a reviewable tuple in code,
+    and the approval gate went to MCP's own readOnlyHint and
+    destructiveHint. None of those answers the question THIS asks.
+
+    The question is the same one it always asked and the name was narrow.
+    "Textish" meant representable as command-line text; the same analysis
+    decides whether a function can be an MCP tool, because JSON Schema
+    admits the same scalars and refuses the same shapes. So the rules below
+    are unchanged and the vocabulary is widened.
+
+    ⚠️ THREE-VALUED, AND THE THIRD VALUE IS THE POINT.
+    'unknown' is not a soft 'no': an unannotated parameter is a question
+    nobody has answered, and collapsing it into either answer would either
+    publish a tool whose schema is a guess or withhold one that is fine.
+
+    Returns
+    -------
+    (arg_status, return_status)
+    Each is one of ``'textish'``, ``'not_textish'``, or ``'unknown'``.
 
     Returns
     -------
@@ -1445,11 +1458,10 @@ def _check_signature_textish(signature_text: str) -> Tuple[str, str]:
 
     fn = fn_nodes[0]
 
-    # Async TextCallables are deliberately unsupported until the execution
-    # layer can await them safely.  The scanner stores async functions with
-    # entity_type='python_function', so they appear in v_text_callable_candidate;
-    # marking as not_textish here ensures they never reach v_text_callable_current
-    # without requiring a schema change.
+    # Async functions are deliberately unsupported until an execution
+    # layer can await them safely. Marking them not_textish here keeps
+    # them out of any published surface without a schema change, and
+    # the reason is the awaiting rather than the signature.
     if isinstance(fn, ast.AsyncFunctionDef):
         return "not_textish", "unknown"
 
@@ -1848,8 +1860,8 @@ class CodeIndexDb:
                 "hash_kind:signature_sha256",
                 "SHA-256 of the entity signature text (the full def/class "
                 "header including decorators).  Emitted for Python function-like "
-                "entities.  Used alongside body_sha256 by v_text_callable_current "
-                "to detect stale TextCallable reviews when the argument list, "
+                "entities.  Used alongside body_sha256 to detect that a "
+                "signature changed when the argument list, "
                 "parameter types, or return annotation changes.",
             ),
             # detection_method values
@@ -2646,100 +2658,8 @@ class CodeIndexDb:
     def query(self, sql: str, params: tuple = ()) -> List[sqlite3.Row]:
         return self._conn.execute(sql, params).fetchall()
 
-    # ------------------------------------------------------------------
-    # TextCallable review operations
 
-    # SQL fragment that fetches a candidate row with its latest hashes.
-    _CANDIDATE_HASH_SQL = (
-        "SELECT vtc.entity_id, vtc.qualified_name, vtc.name, "
-        "       COALESCE(bh.hash_value, '') AS body_hash, "
-        "       COALESCE(sh.hash_value, '') AS signature_hash, "
-        "       CASE WHEN et_doc.text_body IS NOT NULL THEN 1 ELSE 0 END AS has_docstring "
-        "FROM v_text_callable_candidate vtc "
-        "LEFT JOIN entity_hash bh "
-        "    ON bh.entity_id = vtc.entity_id AND bh.hash_kind = 'body_sha256' "
-        "    AND bh.scan_run_id = ("
-        "        SELECT MAX(eh2.scan_run_id) FROM entity_hash eh2 "
-        "        WHERE eh2.entity_id = vtc.entity_id AND eh2.hash_kind = 'body_sha256'"
-        "    ) "
-        "LEFT JOIN entity_hash sh "
-        "    ON sh.entity_id = vtc.entity_id AND sh.hash_kind = 'signature_sha256' "
-        "    AND sh.scan_run_id = ("
-        "        SELECT MAX(eh2.scan_run_id) FROM entity_hash eh2 "
-        "        WHERE eh2.entity_id = vtc.entity_id AND eh2.hash_kind = 'signature_sha256'"
-        "    ) "
-        "LEFT JOIN entity_text et_doc "
-        "    ON et_doc.entity_id = vtc.entity_id AND et_doc.text_kind = 'docstring' "
-    )
 
-    def list_text_callable_candidates(
-        self, name_filter: str = ""
-    ) -> List[sqlite3.Row]:
-        """Return candidate rows with latest hashes and current review status."""
-        base = (
-            "SELECT vtc.entity_id, vtc.qualified_name, vtc.name, vtc.entity_type, "
-            "       vtc.file_path, vtc.start_line, vtc.end_line, vtc.language, "
-            "       COALESCE(bh.hash_value, '') AS body_hash, "
-            "       COALESCE(sh.hash_value, '') AS signature_hash, "
-            "       CASE WHEN et_doc.text_body IS NOT NULL THEN 1 ELSE 0 END "
-            "           AS docstring_present, "
-            "       tcr_latest.exposure_status AS current_review_status "
-            "FROM v_text_callable_candidate vtc "
-            "LEFT JOIN entity_hash bh "
-            "    ON bh.entity_id = vtc.entity_id AND bh.hash_kind = 'body_sha256' "
-            "    AND bh.scan_run_id = ("
-            "        SELECT MAX(eh2.scan_run_id) FROM entity_hash eh2 "
-            "        WHERE eh2.entity_id = vtc.entity_id AND eh2.hash_kind = 'body_sha256'"
-            "    ) "
-            "LEFT JOIN entity_hash sh "
-            "    ON sh.entity_id = vtc.entity_id AND sh.hash_kind = 'signature_sha256' "
-            "    AND sh.scan_run_id = ("
-            "        SELECT MAX(eh2.scan_run_id) FROM entity_hash eh2 "
-            "        WHERE eh2.entity_id = vtc.entity_id AND eh2.hash_kind = 'signature_sha256'"
-            "    ) "
-            "LEFT JOIN entity_text et_doc "
-            "    ON et_doc.entity_id = vtc.entity_id AND et_doc.text_kind = 'docstring' "
-            "LEFT JOIN text_callable_review tcr_latest "
-            "    ON tcr_latest.id = ("
-            "        SELECT MAX(tcr2.id) FROM text_callable_review tcr2 "
-            "        WHERE tcr2.entity_id = vtc.entity_id"
-            "    ) "
-        )
-        if name_filter:
-            escaped = _like_escape(name_filter)
-            return self.query(
-                base + (
-                    "WHERE (vtc.qualified_name LIKE ? ESCAPE '\\' "
-                    "    OR vtc.name LIKE ? ESCAPE '\\') "
-                    "ORDER BY vtc.qualified_name"
-                ),
-                (f"%{escaped}%", f"%{escaped}%"),
-            )
-        return self.query(base + "ORDER BY vtc.qualified_name")
-
-    def list_current_text_callables(
-        self, name_filter: str = ""
-    ) -> List[sqlite3.Row]:
-        """Return approved, hash-fresh TextCallable rows from v_text_callable_current."""
-        base = (
-            "SELECT vtc.review_id, vtc.entity_id, vtc.qualified_name, vtc.name, "
-            "       vtc.entity_type, vtc.file_path, vtc.start_line, vtc.end_line, "
-            "       vtc.language, vtc.docstring_status, vtc.arg_textish_status, "
-            "       vtc.return_textish_status, vtc.exposure_status, "
-            "       vtc.review_note, vtc.reviewed_by, vtc.reviewed_at "
-            "FROM v_text_callable_current vtc "
-        )
-        if name_filter:
-            escaped = _like_escape(name_filter)
-            return self.query(
-                base + (
-                    "WHERE (vtc.qualified_name LIKE ? ESCAPE '\\' "
-                    "    OR vtc.name LIKE ? ESCAPE '\\') "
-                    "ORDER BY vtc.qualified_name"
-                ),
-                (f"%{escaped}%", f"%{escaped}%"),
-            )
-        return self.query(base + "ORDER BY vtc.qualified_name")
 
     def _find_candidate_with_hashes(
         self, qualified_name: str
@@ -2770,194 +2690,9 @@ class CodeIndexDb:
         ).fetchone()
         return row["text_body"] if row else ""
 
-    def _upsert_text_callable_review(
-        self,
-        entity_id: int,
-        sig_hash: str,
-        body_hash: str,
-        docstring_status: str,
-        exposure_status: str,
-        reviewer: str,
-        note: str,
-    ) -> None:
-        """
-        Insert or update the latest text_callable_review row for entity_id.
 
-        Updates the most-recent row (highest id) if one exists; inserts if not.
-        This keeps one authoritative review row per entity while allowing
-        approve/reject to override a prior decision.
 
-        arg_textish_status and return_textish_status are derived mechanically
-        from the stored signature text via _check_signature_textish rather
-        than being assumed 'textish'.
-        """
-        sig_text = self._get_signature_text(entity_id)
-        arg_textish, ret_textish = _check_signature_textish(sig_text)
 
-        existing = self._conn.execute(
-            "SELECT id FROM text_callable_review "
-            "WHERE entity_id = ? ORDER BY id DESC LIMIT 1",
-            (entity_id,),
-        ).fetchone()
-        if existing is None:
-            self._conn.execute(
-                "INSERT INTO text_callable_review "
-                "(entity_id, signature_hash, body_hash, docstring_status, "
-                " arg_textish_status, return_textish_status, exposure_status, "
-                " review_note, reviewed_by, reviewed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    entity_id, sig_hash, body_hash, docstring_status,
-                    arg_textish, ret_textish,
-                    exposure_status, note or None, reviewer or None, _utcnow(),
-                ),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE text_callable_review "
-                "SET signature_hash = ?, body_hash = ?, "
-                "    docstring_status = ?, "
-                "    arg_textish_status = ?, "
-                "    return_textish_status = ?, "
-                "    exposure_status = ?, "
-                "    review_note = ?, reviewed_by = ?, reviewed_at = ? "
-                "WHERE id = ?",
-                (
-                    sig_hash, body_hash, docstring_status,
-                    arg_textish, ret_textish,
-                    exposure_status, note or None, reviewer or None, _utcnow(),
-                    existing["id"],
-                ),
-            )
-
-    def approve_text_callable(
-        self,
-        qualified_name: str,
-        reviewer: str = "",
-        note: str = "",
-    ) -> str:
-        """Approve a TextCallable candidate.  Returns a short confirmation string."""
-        row = self._find_candidate_with_hashes(qualified_name)
-        if row is None:
-            raise CommandError(
-                f"no TextCallable candidate found: {qualified_name!r}  "
-                "(run 'scan' first, or check the qualified name)"
-            )
-        body_hash = row["body_hash"]
-        sig_hash = row["signature_hash"]
-        if not body_hash:
-            raise CommandError(
-                f"candidate has no body hash: {qualified_name!r}  "
-                "(re-run 'scan' to populate hashes)"
-            )
-        if not sig_hash:
-            raise CommandError(
-                f"candidate has no signature hash: {qualified_name!r}  "
-                "(re-run 'scan' to populate hashes)"
-            )
-        docstring_status = "reviewed" if row["has_docstring"] else "missing"
-        self._upsert_text_callable_review(
-            entity_id=row["entity_id"],
-            sig_hash=sig_hash,
-            body_hash=body_hash,
-            docstring_status=docstring_status,
-            exposure_status="approved",
-            reviewer=reviewer,
-            note=note,
-        )
-        self._conn.commit()
-        return f"approved: {qualified_name}"
-
-    def reject_text_callable(
-        self,
-        qualified_name: str,
-        reviewer: str = "",
-        note: str = "",
-    ) -> str:
-        """Reject a TextCallable candidate.  Returns a short confirmation string."""
-        row = self._find_candidate_with_hashes(qualified_name)
-        if row is None:
-            raise CommandError(
-                f"no TextCallable candidate found: {qualified_name!r}  "
-                "(run 'scan' first, or check the qualified name)"
-            )
-        body_hash = row["body_hash"]
-        sig_hash = row["signature_hash"]
-        if not body_hash:
-            raise CommandError(
-                f"candidate has no body hash: {qualified_name!r}"
-            )
-        if not sig_hash:
-            raise CommandError(
-                f"candidate has no signature hash: {qualified_name!r}"
-            )
-        docstring_status = "reviewed" if row["has_docstring"] else "missing"
-        self._upsert_text_callable_review(
-            entity_id=row["entity_id"],
-            sig_hash=sig_hash,
-            body_hash=body_hash,
-            docstring_status=docstring_status,
-            exposure_status="rejected",
-            reviewer=reviewer,
-            note=note,
-        )
-        self._conn.commit()
-        return f"rejected: {qualified_name}"
-
-    def bootstrap_text_callables(
-        self, qnames: frozenset
-    ) -> Tuple[List[str], List[str]]:
-        """
-        Seed approval rows for each qualified name in qnames.
-
-        Only inserts a row when no existing text_callable_review row exists
-        for that entity_id.  Does NOT overwrite approved, rejected, or stale
-        rows.  Returns (approved_list, skipped_list).
-        """
-        approved: List[str] = []
-        skipped: List[str] = []
-
-        for qname in sorted(qnames):
-            row = self._find_candidate_with_hashes(qname)
-            if row is None:
-                skipped.append(f"{qname} (not found in candidates — scan first)")
-                continue
-
-            body_hash = row["body_hash"]
-            sig_hash = row["signature_hash"]
-            if not body_hash or not sig_hash:
-                skipped.append(f"{qname} (missing hashes — re-run scan)")
-                continue
-
-            existing = self._conn.execute(
-                "SELECT id, exposure_status FROM text_callable_review "
-                "WHERE entity_id = ? ORDER BY id DESC LIMIT 1",
-                (row["entity_id"],),
-            ).fetchone()
-            if existing is not None:
-                skipped.append(
-                    f"{qname} (review exists: {existing['exposure_status']})"
-                )
-                continue
-
-            docstring_status = "reviewed" if row["has_docstring"] else "missing"
-            sig_text = self._get_signature_text(row["entity_id"])
-            arg_textish, ret_textish = _check_signature_textish(sig_text)
-            self._conn.execute(
-                "INSERT INTO text_callable_review "
-                "(entity_id, signature_hash, body_hash, docstring_status, "
-                " arg_textish_status, return_textish_status, exposure_status, "
-                " review_note, reviewed_by, reviewed_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, 'approved', "
-                " 'bootstrap seed', 'bootstrap', ?)",
-                (
-                    row["entity_id"], sig_hash, body_hash, docstring_status,
-                    arg_textish, ret_textish, _utcnow(),
-                ),
-            )
-            approved.append(qname)
-
-        return approved, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -4031,7 +3766,7 @@ class CodeScanner:
                 db.insert_entity_hash(entity_id, scan_run_id, "body_sha256", new_hash)
 
                 # Emit signature_sha256 when the entity has a signature text.
-                # Used by v_text_callable_current to detect that an approval
+                # Used to detect that a recorded decision about an entity
                 # is stale when the argument list or return type has changed.
                 sig_text = ""
                 for _tk, _tb in rec.get("texts", []):
@@ -8076,568 +7811,22 @@ def validate_source(
     return _finish()
 
 
-# ---------------------------------------------------------------------------
-# TextCallableCommand — metadata object for a single approved callable
-# ---------------------------------------------------------------------------
 
 
-@dataclass
-class TextCallableCommand:
-    """
-    Metadata representation of a single AI-approved text-callable function.
 
-    This object is **metadata only**.  It does not hold a reference to the
-    live callable and does not execute code.
 
-    Fields are populated from ``v_text_callable_current`` rows at registry
-    load time via ``from_row()``.  A future phase may add ``invoke()`` —
-    leave room by keeping the dataclass open.
 
-    Command naming note
-    -------------------
-    ``command_name`` is currently the bare function name (last dotted segment
-    of ``qualified_name``).  This is sufficient for single-repo use, but
-    future multi-repo deployments may expose two functions with the same bare
-    name from different repos (e.g. both have a "scan" function).  A future
-    phase should add repo-qualified lookup (e.g. ``<repo>/<command_name>``)
-    to ``find()``.  The ``repo_name`` field is already present to support
-    this.
-    """
 
-    command_name: str           # short name derived from the function name
-    entity_id: int
-    qualified_name: str
-    callable_kind: str          # entity_type from the scanner (e.g. python_function)
-    summary: str                # first sentence of docstring, if available
-    description: str            # full docstring text, if available
-    arg_spec: List[Dict[str, Any]]   # [{name, type, description}]
-    return_spec: Dict[str, Any]      # {type, description}
-    repo_name: str
-    repo_root: str
-    file_path: str
-    start_line: Optional[int]
-    end_line: Optional[int]
-    review_note: Optional[str]
-    reviewed_by: Optional[str]
-    reviewed_at: str
 
-    # ------------------------------------------------------------------
-    # Construction
 
-    @classmethod
-    def from_row(cls, row: object) -> "TextCallableCommand":
-        """
-        Materialise a TextCallableCommand from a self-contained DB row.
 
-        The row must come from the registry's loading query which JOINs
-        ``entity_text`` and ``git_repo`` so that docstring and repo metadata
-        are available without any secondary ``entity_id`` lookup.
 
-        Accepts a sqlite3.Row, a dict, or any object supporting ``row[key]``
-        or ``getattr(row, key)`` access.
-        """
-        def g(key: str, default: object = None) -> object:
-            if isinstance(row, dict):
-                return row.get(key, default)
-            try:
-                return row[key]  # type: ignore[index]
-            except (KeyError, IndexError, TypeError):
-                pass
-            return getattr(row, key, default)
 
-        qname: str = str(g("qualified_name") or "")
-        command_name = qname.rsplit(".", 1)[-1] if "." in qname else qname
 
-        # Docstring fields come directly from the row (self-contained).
-        docstring_text: str = str(g("docstring_text") or "")
-        first_para = docstring_text.split("\n\n")[0].strip()
-        summary = first_para.splitlines()[0].strip() if first_para else ""
 
-        return cls(
-            command_name   = command_name,
-            entity_id      = int(g("entity_id") or 0),
-            qualified_name = qname,
-            callable_kind  = str(g("entity_type") or ""),
-            summary        = summary,
-            description    = docstring_text,
-            arg_spec       = [],   # populated by AI review in a future phase
-            return_spec    = {"type": "text", "description": ""},
-            repo_name      = str(g("repo_name") or ""),
-            repo_root      = str(g("repo_root") or ""),
-            file_path      = str(g("file_path") or ""),
-            start_line     = g("start_line"),
-            end_line       = g("end_line"),
-            review_note    = g("review_note"),
-            reviewed_by    = g("reviewed_by"),
-            reviewed_at    = str(g("reviewed_at") or ""),
-        )
 
-    # ------------------------------------------------------------------
-    # Serialisation
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Return a JSON-serialisable dict suitable for MCP tool descriptions."""
-        return {
-            "command_name":   self.command_name,
-            "entity_id":      self.entity_id,
-            "qualified_name": self.qualified_name,
-            "callable_kind":  self.callable_kind,
-            "summary":        self.summary,
-            "description":    self.description,
-            "arg_spec":       self.arg_spec,
-            "return_spec":    self.return_spec,
-            "repo_name":      self.repo_name,
-            "repo_root":      self.repo_root,
-            "file_path":      self.file_path,
-            "start_line":     self.start_line,
-            "end_line":       self.end_line,
-            "review_note":    self.review_note,
-            "reviewed_by":    self.reviewed_by,
-            "reviewed_at":    self.reviewed_at,
-        }
 
-    def format_help_text(self) -> str:
-        """Return a human-readable help block for this command."""
-        lines: List[str] = [
-            f"command       : {self.command_name}",
-            f"qualified_name: {self.qualified_name}",
-            f"kind          : {self.callable_kind}",
-        ]
-        if self.repo_name:
-            lines.append(f"repo          : {self.repo_name}")
-        if self.summary:
-            lines.append(f"summary       : {self.summary}")
-        if self.description and self.description != self.summary:
-            for dl in self.description.splitlines():
-                lines.append(f"  {dl}")
-        if self.arg_spec:
-            lines.append("args:")
-            for a in self.arg_spec:
-                atype = a.get("type") or "any"
-                adesc = a.get("description") or ""
-                suffix = f"  — {adesc}" if adesc else ""
-                lines.append(f"    {a['name']} : {atype}{suffix}")
-        ret_type = self.return_spec.get("type") or "any"
-        ret_desc = self.return_spec.get("description") or ""
-        ret_suffix = f"  — {ret_desc}" if ret_desc else ""
-        lines.append(f"returns       : {ret_type}{ret_suffix}")
-        if self.file_path:
-            loc = f"{self.file_path}:{self.start_line}-{self.end_line}" \
-                  if self.start_line else self.file_path
-            lines.append(f"location      : {loc}")
-        return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# TextCallableArgumentCoercer — lightweight text → Python value converter
-# ---------------------------------------------------------------------------
-
-
-class TextCallableArgumentCoercer:
-    """
-    Convert text (or already-typed) inputs into Python values.
-
-    Supported target type names (case-insensitive)::
-
-        str / string
-        int / integer
-        float
-        bool / boolean
-        list / array
-        dict / object / json
-
-    An unknown type name raises ``ValueError`` — there is no silent fallback.
-    """
-
-    # Canonical name → handler key mapping.
-    _ALIASES: Dict[str, str] = {
-        "str":     "str",
-        "string":  "str",
-        "int":     "int",
-        "integer": "int",
-        "float":   "float",
-        "bool":    "bool",
-        "boolean": "bool",
-        "list":    "list",
-        "array":   "list",
-        "dict":    "dict",
-        "object":  "dict",
-        "json":    "dict",
-    }
-
-    def coerce(self, value: object, target_type: str) -> object:
-        """
-        Coerce *value* to *target_type*.
-
-        Raises ``ValueError`` for unknown type names or conversion failures.
-        """
-        raw_type = (target_type or "").strip().lower()
-        canonical = self._ALIASES.get(raw_type)
-        if canonical is None:
-            raise ValueError(
-                f"unknown target type {target_type!r}. "
-                f"Supported: {', '.join(sorted(self._ALIASES))}"
-            )
-
-        raw = str(value) if not isinstance(value, str) else value
-
-        if canonical == "str":
-            return raw
-        if canonical == "int":
-            try:
-                return int(raw)
-            except (ValueError, TypeError):
-                raise ValueError(f"cannot coerce {raw!r} to int")
-        if canonical == "float":
-            try:
-                return float(raw)
-            except (ValueError, TypeError):
-                raise ValueError(f"cannot coerce {raw!r} to float")
-        if canonical == "bool":
-            if isinstance(value, bool):
-                return value
-            if raw.strip().lower() in ("1", "true", "yes", "y", "on"):
-                return True
-            if raw.strip().lower() in ("0", "false", "no", "n", "off"):
-                return False
-            raise ValueError(f"cannot coerce {raw!r} to bool")
-        if canonical in ("list", "dict"):
-            return self.coerce_json(raw)
-        # Should be unreachable, but be explicit.
-        raise ValueError(f"internal error: unhandled canonical type {canonical!r}")
-
-    def coerce_json(self, text: str) -> object:
-        """Parse *text* as JSON and return the result."""
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"invalid JSON: {exc}") from exc
-
-
-# ---------------------------------------------------------------------------
-# TextCallableCommandRegistry — DB-backed registry of approved commands
-# ---------------------------------------------------------------------------
-
-
-class TextCallableCommandRegistry:
-    """
-    Materialise approved TextCallableCommand objects from ``v_text_callable_current``.
-
-    The registry is **not** manually populated.  It reads directly from the
-    database so that an AI review approval (followed by a rescan) automatically
-    makes a command available — with no code changes required.
-
-    The *db* argument accepts any object that exposes a ``query(sql, params)``
-    method returning a list of row-like objects supporting ``row["column"]``
-    access.  Both ``CodeIndexDb`` and ``CodeIntelDbUnionConnection`` satisfy
-    this contract.  A raw ``sqlite3.Connection`` is also accepted.
-
-    Each row returned by the loading query is **self-contained**: docstring
-    text and repo metadata are obtained via SQL JOINs in the same query, so
-    no secondary ``entity_id`` lookup is required.  This makes the registry
-    safe to use with ``CodeIntelDbUnionConnection`` where ``entity_id`` is
-    not globally unique across repos.
-
-    Design note: ``invoke()`` is intentionally absent.  A future phase will
-    add execution, dispatch, and MCP exposure.
-
-    Command naming note
-    -------------------
-    ``find()`` currently matches on ``command_name`` (bare function name) and
-    ``qualified_name``.  In a future multi-repo deployment two repos may both
-    expose the same ``command_name``.  A repo-qualified lookup key will be
-    needed; see ``TextCallableCommand`` for discussion.
-    """
-
-    # SQL that produces self-contained rows — no secondary lookups needed.
-    # Joins entity_text for docstring and git_repo for repo metadata.
-    # Works against a single CodeIndexDb or through CodeIntelDbUnionConnection
-    # (which runs the query per-repo and merges results in Python).
-    _LOAD_SQL = (
-        "SELECT vtc.review_id, vtc.entity_id, vtc.qualified_name, vtc.name, "
-        "       vtc.entity_type, vtc.file_path, vtc.start_line, vtc.end_line, "
-        "       vtc.language, vtc.docstring_status, vtc.arg_textish_status, "
-        "       vtc.return_textish_status, vtc.exposure_status, "
-        "       vtc.review_note, vtc.reviewed_by, vtc.reviewed_at, "
-        "       COALESCE(et.text_body, '') AS docstring_text, "
-        "       COALESCE(gr.repo_slug, '') AS repo_name, "
-        "       COALESCE(gr.root_path, '') AS repo_root "
-        "FROM v_text_callable_current vtc "
-        "LEFT JOIN entity_text et "
-        "       ON et.entity_id = vtc.entity_id AND et.text_kind = 'docstring' "
-        "LEFT JOIN code_entity ce ON ce.id = vtc.entity_id "
-        "LEFT JOIN git_branch gb  ON gb.id = ce.branch_id "
-        "LEFT JOIN git_repo gr    ON gr.id = gb.repo_id "
-        "ORDER BY vtc.qualified_name"
-    )
-
-    def __init__(self, db: object) -> None:
-        self._db = db
-        self._cache: Optional[List[TextCallableCommand]] = None
-
-    # ------------------------------------------------------------------
-    # Public API
-
-    def commands(self) -> List[TextCallableCommand]:
-        """Return all currently approved TextCallableCommands."""
-        if self._cache is None:
-            self._cache = self._load()
-        return list(self._cache)
-
-    def find(self, name: str) -> Optional[TextCallableCommand]:
-        """
-        Look up a command by command_name or qualified_name.
-        Returns None if not found.
-        """
-        for cmd in self.commands():
-            if cmd.command_name == name or cmd.qualified_name == name:
-                return cmd
-        return None
-
-    def help_json(self) -> List[Dict[str, Any]]:
-        """Return a list of to_dict() payloads for all approved commands."""
-        return [cmd.to_dict() for cmd in self.commands()]
-
-    def help_text(self) -> str:
-        """Return a human-readable listing of all approved commands."""
-        cmds = self.commands()
-        if not cmds:
-            return "No approved text-callable commands found."
-        blocks = [cmd.format_help_text() for cmd in cmds]
-        return "\n\n".join(blocks)
-
-    def invalidate(self) -> None:
-        """Drop the in-memory cache so the next call re-reads from the DB."""
-        self._cache = None
-
-    # ------------------------------------------------------------------
-    # Private
-
-    def _query(self, sql: str, params: object = ()) -> list:
-        db = self._db
-        # CodeIndexDb / CodeIntelDbUnionConnection
-        if hasattr(db, "query"):
-            return db.query(sql, params)
-        # Raw sqlite3.Connection
-        if hasattr(db, "execute"):
-            cur = db.execute(sql, params)  # type: ignore[union-attr]
-            cur.row_factory = sqlite3.Row
-            return cur.fetchall()
-        raise TypeError(f"unsupported db type: {type(db)!r}")
-
-    def _load(self) -> List[TextCallableCommand]:
-        rows = self._query(self._LOAD_SQL)
-        return [TextCallableCommand.from_row(row) for row in rows]
-
-
-# ---------------------------------------------------------------------------
-# TextCallable management functions
-#
-# These are ordinary top-level Python functions that are themselves eligible
-# TextCallable candidates.  After 'bootstrap-text-callables' is run, they
-# appear in v_text_callable_current and become callable through the generic
-# CLI invocation path — no bespoke CLI handlers required.
-# ---------------------------------------------------------------------------
-
-
-def text_callable_candidates(
-    db_path: str = "",
-    name_filter: str = "",
-    json_output: bool = False,
-) -> str:
-    """List TextCallable candidate functions.
-
-    Reads from v_text_callable_candidate and includes the latest body and
-    signature hashes plus any existing review status.  Pass name_filter to
-    restrict results by qualified name or bare name (LIKE match).
-    """
-    db = CodeIndexDb(_resolve_db_path(db_path))
-    try:
-        rows = db.list_text_callable_candidates(name_filter)
-    finally:
-        db.close()
-
-    if json_output:
-        return json.dumps([dict(r) for r in rows], indent=2, default=str)
-
-    if not rows:
-        msg = "No TextCallable candidates found."
-        if name_filter:
-            msg = f"No TextCallable candidates matching {name_filter!r}."
-        return msg
-
-    lines = [f"TextCallable candidates ({len(rows)}):"]
-    for row in rows:
-        rev = row["current_review_status"] or "-"
-        doc = "yes" if row["docstring_present"] else "no"
-        bh = (row["body_hash"] or "")[:10] or "-"
-        sh = (row["signature_hash"] or "")[:10] or "-"
-        fp = row["file_path"] or ""
-        loc = f"{fp}:{row['start_line']}-{row['end_line']}" if fp else "-"
-        lines.append(
-            f"  {row['qualified_name']}  [{row['entity_type']}]"
-            f"  docstring={doc}  review={rev}"
-            f"  body={bh}  sig={sh}  @ {loc}"
-        )
-    return "\n".join(lines)
-
-
-def text_callables(
-    db_path: str = "",
-    name_filter: str = "",
-    json_output: bool = False,
-) -> str:
-    """List currently approved, hash-fresh TextCallables.
-
-    Reads from v_text_callable_current.  Only functions whose body and
-    signature hashes still match the reviewed hashes are shown.
-    """
-    db = CodeIndexDb(_resolve_db_path(db_path))
-    try:
-        rows = db.list_current_text_callables(name_filter)
-    finally:
-        db.close()
-
-    if json_output:
-        return json.dumps([dict(r) for r in rows], indent=2, default=str)
-
-    if not rows:
-        msg = "No approved TextCallables found."
-        if name_filter:
-            msg = f"No approved TextCallables matching {name_filter!r}."
-        return msg
-
-    lines = [f"Approved TextCallables ({len(rows)}):"]
-    for row in rows:
-        fp = row["file_path"] or ""
-        loc = f"{fp}:{row['start_line']}-{row['end_line']}" if fp else "-"
-        lines.append(
-            f"  {row['qualified_name']}  [{row['entity_type']}]"
-            f"  reviewed_by={row['reviewed_by'] or '-'}"
-            f"  reviewed_at={row['reviewed_at'] or '-'}  @ {loc}"
-        )
-    return "\n".join(lines)
-
-
-def approve_text_callable(
-    qualified_name: str,
-    reviewer: str = "",
-    note: str = "",
-    db_path: str = "",
-) -> str:
-    """Approve a TextCallable candidate by qualified name.
-
-    Looks up the candidate in v_text_callable_candidate, records the current
-    body and signature hashes in text_callable_review with status 'approved',
-    and returns a confirmation string.
-    """
-    db = _open_db(db_path=db_path, for_write=True)
-    try:
-        return db.approve_text_callable(
-            qualified_name, reviewer=reviewer, note=note
-        )
-    finally:
-        db.close()
-
-
-def reject_text_callable(
-    qualified_name: str,
-    reviewer: str = "",
-    note: str = "",
-    db_path: str = "",
-) -> str:
-    """Reject a TextCallable candidate by qualified name.
-
-    Records a rejection row in text_callable_review.  Rejected functions
-    do not appear in v_text_callable_current.
-    """
-    db = _open_db(db_path=db_path, for_write=True)
-    try:
-        return db.reject_text_callable(
-            qualified_name, reviewer=reviewer, note=note
-        )
-    finally:
-        db.close()
-
-
-def text_callable_help_json(db_path: str = "") -> str:
-    """Return help JSON for all currently approved TextCallables.
-
-    Produces JSON in the same style as help-json.  Each entry includes
-    command name, aliases, parameters, summary, long description, qualified
-    name, and source location.  Introspects live function signatures via
-    inspect when the function is available in this module.
-    """
-    db = CodeIndexDb(_resolve_db_path(db_path))
-    try:
-        rows = db.list_current_text_callables()
-    finally:
-        db.close()
-
-    current_globals = globals()
-    payload: List[Dict[str, Any]] = []
-    for row in rows:
-        func_name = row["name"]
-        func = current_globals.get(func_name)
-        if func is not None:
-            dash_name = func_name.replace("_", "-")
-            spec = _CommandSpec(func_name, func, aliases=(dash_name,))
-            entry = spec.describe()
-        else:
-            dash_name = func_name.replace("_", "-")
-            entry = {
-                "command": func_name,
-                "aliases": [dash_name],
-                "parameters": [],
-                "summary": "",
-                "long_description": "",
-            }
-        entry["qualified_name"] = row["qualified_name"]
-        entry["file_path"] = row["file_path"] or ""
-        entry["start_line"] = row["start_line"]
-        entry["end_line"] = row["end_line"]
-        payload.append(entry)
-
-    return json.dumps(payload, indent=2, default=str)
-
-
-# ---------------------------------------------------------------------------
-# bootstrap-text-callables — built-in seed command
-# ---------------------------------------------------------------------------
-
-
-def bootstrap_text_callables(*, db_path: str = "") -> str:
-    """Seed approval for the CodeIntel TextCallable management functions.
-
-    Approves the bootstrap set of TextCallable management functions using
-    their current scanned body and signature hashes.  Only inserts a review
-    row when no existing row exists for that qualified name — existing
-    approved, rejected, or stale rows are not overwritten.
-
-    Run 'scan <path/to/codeintel.py>' before bootstrapping so that the
-    management functions appear in v_text_callable_candidate with fresh
-    hashes.
-    """
-    db = _open_db(require_existing=True, db_path=db_path, for_write=True)
-    try:
-        approved, skipped = db.bootstrap_text_callables(
-            BOOTSTRAP_TEXT_CALLABLE_QNAMES
-        )
-        db.commit()
-    finally:
-        db.close()
-
-    lines = ["bootstrap-text-callables:"]
-    for qn in approved:
-        lines.append(f"  approved : {qn}")
-    for qn in skipped:
-        lines.append(f"  skipped  : {qn}")
-    if not approved and not skipped:
-        lines.append(
-            "  (no bootstrap candidates found — "
-            "run 'scan' on codeintel.py first)"
-        )
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -8646,7 +7835,6 @@ def bootstrap_text_callables(*, db_path: str = "") -> str:
 
 PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "scan":                     scan,
-    "find":                     find,
     "orient":                   orient,
     "status":                   status,
     "stale":                    stale,
@@ -8655,9 +7843,6 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "ack_drift":                ack_drift,
     "ignore-drift":             ignore_drift,
     "ignore_drift":             ignore_drift,
-    "commands":                 commands,
-    "help-json":                help_json,
-    "help_json":                help_json,
     "map":                      map_repo,
     "map_repo":                 map_repo,
     "validate-source":          validate_source,
@@ -8674,12 +7859,6 @@ PUBLISHED_COMMANDS: Dict[str, Callable] = {
     "catalogue":                Workspace.catalogue,
     "catalog":                  Workspace.catalogue,
     "annotate":                 annotate,
-    # bootstrap-text-callables is a built-in: it solves the chicken-and-egg
-    # problem of approving the management functions before any TextCallable is
-    # approved.  The 5 management functions themselves are NOT listed here —
-    # they are exposed generically through v_text_callable_current.
-    "bootstrap-text-callables": bootstrap_text_callables,
-    "bootstrap_text_callables": bootstrap_text_callables,
 }
 
 
@@ -8693,81 +7872,6 @@ def build_registry() -> PublishedCommandRegistry:
     return _registry()
 
 
-def _try_invoke_text_callable(
-    command_token: str, rest: List[str]
-) -> Optional[int]:
-    """
-    Look up command_token in v_text_callable_current; invoke if found.
-
-    Normalises the token to both underscore and dash forms before lookup.
-    Finds the function in this module's globals by bare function name.
-    Uses PublishedCommandRegistry._bind for argument parsing.
-
-    Returns an exit code int (0 = success, 1 = error) if the command was
-    found and handled, or None if no matching approved TextCallable exists.
-    """
-    name_variants = {
-        command_token,
-        command_token.replace("-", "_"),
-        command_token.replace("_", "-"),
-    }
-
-    try:
-        db = CodeIndexDb(_resolve_db_path())
-        rows = db.list_current_text_callables()
-        db.close()
-    except Exception:
-        return None
-
-    matched_row = None
-    for row in rows:
-        if row["name"] in name_variants:
-            matched_row = row
-            break
-
-    if matched_row is None:
-        return None
-
-    func_name = matched_row["name"]
-    func = globals().get(func_name)
-    if func is None:
-        print(
-            f"TextCallable command failed: {func_name}",
-            file=sys.stderr,
-        )
-        print(
-            f"Reason: function {func_name!r} not found in module globals",
-            file=sys.stderr,
-        )
-        return 1
-
-    spec = _CommandSpec(func_name, func)
-    _tmp_reg = PublishedCommandRegistry()
-
-    try:
-        bound = _tmp_reg._bind(spec, rest)
-    except CommandError as exc:
-        print(f"TextCallable command failed: {func_name}", file=sys.stderr)
-        print(f"Reason: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        result = func(**bound)
-    except CommandError as exc:
-        print(f"TextCallable command failed: {func_name}", file=sys.stderr)
-        print(f"Reason: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:
-        print(f"TextCallable command failed: {func_name}", file=sys.stderr)
-        print(f"Reason: {exc}", file=sys.stderr)
-        return 1
-
-    if isinstance(result, str):
-        if result:
-            print(result)
-    elif isinstance(result, (dict, list)):
-        print(json.dumps(result, indent=2, default=str))
-    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -8780,18 +7884,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     command_token = args[0]
 
-    # 1. Built-in commands take precedence over TextCallable commands.
+    # ⚠️ THERE IS NO SECOND TIER ANY MORE. A command is
+    # published in PUBLISHED_COMMANDS or it does not exist. The fall-through
+    # to database-approved callables went with TextCallable on 2 Nov 2026,
+    # and `py_compile` could not see that this call site outlived the
+    # function: it was a NameError waiting for the first unknown command.
     spec = registry.resolve(command_token)
     if spec is not None:
         return registry.run(args)
 
-    # 2. Fall through to approved TextCallable commands when the DB exists.
-    if _resolve_db_path().exists():
-        exit_code = _try_invoke_text_callable(command_token, args[1:])
-        if exit_code is not None:
-            return exit_code
-
-    # 3. Unknown command.
+    # Unknown command.
     registry.print_usage(unknown=command_token)
     return 1
 
