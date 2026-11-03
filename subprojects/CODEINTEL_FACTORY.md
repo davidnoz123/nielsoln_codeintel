@@ -23,6 +23,54 @@ again each time.
 **The problem is findability, not duplication.**  Duplication is the symptom you get
 after failing to find the original.
 
+> ### EXTENDED 3 Nov 2026: the PRIMARY purpose is not in this section
+>
+> ⚠️ AND IT IS THE PRIMARY ONE, WHICH MAKES THIS AN UNUSUAL
+> EXTENSION. Everything above is cross-repo reuse. The purpose that came
+> first, and that the whole index was built to serve, is an agent working
+> **inside one repo** using the index instead of grepping it.
+>
+> **The driver was price.** Recorded here because it is the reason the
+> project exists and it was written down nowhere. GitHub and Microsoft
+> moved Copilot from roughly 0.04 USD per prompt to per-token billing
+> earlier in 2026, at a rate the author considered unreasonable. Per-prompt
+> pricing makes an agent's grepping free; per-token pricing makes it the
+> dominant cost. So the index exists to answer, cheaply and from a
+> database, the questions an agent would otherwise answer by reading
+> source.
+>
+> **Every measurement this project has is of THAT use case**, not of the
+> federated one. Measured on an agent working on slate_tools, in
+> slate_tools: ingested bytes down 69%, the share of agents that opened
+> source down from 96% to none, `brief()` halving the number of calls, and
+> one sentence of header text, the stopping rule, outperforming every
+> structural change tried. The warehouse above has no measurements at all
+> yet.
+>
+> **Three consequences for anyone reading this cold.**
+>
+> The ten `.codeintel/` directories in the workspace are not ten feeds into
+> a catalogue. They are ten repos each indexed for **its own** agent. Read
+> the other way they look like infrastructure for federation, which is how
+> a full day was spent treating federation as the point.
+>
+> `orient` is the primary verb, not a lookup helper: *"agent-facing entity
+> lookup, rich orientation information"* is the grep replacement, and it is
+> the thing an in-repo agent calls first.
+>
+> And the surface ranks differently. `status` and `stale` matter most,
+> because "is the index current for the file I am about to edit" is an
+> in-repo agent's first question and a stale index is worse than none.
+> `calls` is next, because "who calls the thing I am about to change" is
+> the most expensive grep there is. Then `validate-source`, for "I have
+> just edited, does the index still match". `catalogue`, `collisions` and
+> `registry` are the secondary half.
+>
+> This also settles why codeintelx should merge in here rather than sit
+> beside: the two were solving ONE problem, in-repo token cost, from two
+> directions. Static extraction, and evidence from the subject's own tests.
+> Not complementary by accident.
+
 ## 2. What the database is
 
 This changed during design, and it changes much of what follows.
