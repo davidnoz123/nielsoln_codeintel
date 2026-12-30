@@ -241,11 +241,25 @@ whose job is describing capabilities.
 
 `AGENTS.base` requires a `<major>.<minor>` release branch for the virtual-tag
 system, and never `main`.
+It also requires HEAD to match the upstream tip before a version string is
+relied on, because the patch number counts first-parent commits on the branch.
 
-⚠️ This repo is currently on `codeintel-paths-versions-provenance`, which
-matches neither pattern, so versioning does not work here yet.
-It also carries commits that are not on any remote.
-Settle both before relying on a version string from this repo.
+This repo is on `0.1` and `origin/0.1` exists, so both are reachable here.
+
+⚠️ CORRECTED 31 December 2026, and the paragraph that stood here was
+right to warn.
+It said the repo was on `codeintel-paths-versions-provenance`, which matches
+neither pattern, and that versioning therefore did not work here.
+Both halves were true when they were written.
+The branch half was settled on 30 October 2026 by `82a0c72`, which created
+`0.1` at that branch's tip, and the warning then went stale while carrying on
+instructing every agent that read it.
+The old branch is still present and still points at `82a0c72`, so it is fully
+contained in `0.1` and holds nothing of its own.
+
+⚠️ `main` is at `02f084e` from 6 July 2026 and is MEANT to be behind.
+A release branch is merged into `main` when a release is ready, so a stale
+`main` is the normal state here rather than something to repair.
 
 ---
 
